@@ -1,5 +1,7 @@
-# CI for every pull request and for main, on the repo's victus self-hosted
-# runner (Linux, Rust toolchain in the image).
+# CI for every pull request and for main, on GitHub-hosted `ubuntu-latest`
+# (free for this public repo; its image ships rustup with rustfmt and clippy).
+# Not on victus: a public repo's pull requests could run code on a persistent
+# self-hosted runner.
 name: CI
 
 on:
@@ -12,10 +14,16 @@ permissions:
 
 jobs:
   rust:
-    runs-on: [self-hosted, victus]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Hosted runners start cold: cache ~/.cargo and target/ between runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy

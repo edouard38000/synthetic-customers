@@ -104,7 +104,7 @@ The answers and ratings were written for this repo.
 
 `tests/gold_agreement.rs` scores the gold set with the local Scorer and fails
 below the thresholds below. It runs when the model is cached (after `setup`)
-or when `CI` is set (the victus runner, where it downloads the model once);
+or when `CI` is set (GitHub Actions, where it downloads the model each run);
 otherwise it is skipped with a message, so `cargo test` needs no network.
 `SYNTHETIC_CUSTOMERS_SKIP_GOLD=1` skips it always (`0`, `false` or empty
 count as unset, for both variables).

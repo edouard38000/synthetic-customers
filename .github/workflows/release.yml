@@ -4,10 +4,10 @@
 # Builds run natively on GitHub-hosted runners (free for this public repo),
 # one per OS and CPU, so crates that link a native library (the ONNX runtime
 # the local Scorer will bring) build the same way they would on a user's
-# machine. The publish job also runs GitHub-hosted, not on victus: victus
-# runs CI for pull requests from anyone (public repo), so code from a PR
-# could persist there and tamper with release files before they are
-# checksummed and uploaded with a write token. A fresh hosted VM avoids that.
+# machine. The publish job also runs on a fresh GitHub-hosted VM, never a
+# persistent self-hosted runner, where code from a pull request (public repo)
+# could linger and tamper with release files before they are checksummed and
+# uploaded with a write token.
 #
 # Assets, one per target, plus SHA256SUMS.txt (sha256sum format):
 #   synthetic-customers-<target>.tar.gz   macOS and Linux
