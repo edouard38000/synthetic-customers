@@ -1,0 +1,8 @@
+# Paths an agent should essentially never hand-edit. Read by the owner's
+# path-guard hook on every Edit/Write. One rule per line:
+#   deny <glob>  # reason   refuses the edit
+#   ask <glob>   # reason   asks first
+# Globs follow review-loop's protected-paths rules (with `/` = from the repo
+# root, case-insensitive).
+ask tests/data/gold_set.json  # the gold set the local Scorer is measured against
+ask tests/gold_agreement.rs   # holds MIN_SPEARMAN / MAX_MAE, the Scorer's agreement thresholds
