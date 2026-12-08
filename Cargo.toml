@@ -23,6 +23,8 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls", "jso
 
 [dev-dependencies]
 assert_cmd = "2.2.2"
+# Property tests (tests/props.rs, #20). Pre-release, so pinned exactly.
+ephyra = "=0.0.1"
 tempfile = "3.27.0"
 
 # The local Scorer's model runs far too slowly unoptimised; optimise its
