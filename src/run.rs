@@ -42,21 +42,26 @@ pub struct AnswerRecord {
 /// One line of the data file. An answer is saved as soon as it arrives,
 /// before it is scored, so a Scorer failure (network, key, rate limit) never
 /// loses an answer already paid for; a resume scores the saved ones.
+///
+/// Public, with [`load_records`] and [`write_records`], only so the property
+/// tests (`tests/props.rs`) can round-trip the data file.
+#[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-struct SavedAnswer {
-    concept: String,
-    customer: usize,
-    attributes: IndexMap<String, String>,
-    answer: String,
+pub struct SavedAnswer {
+    pub concept: String,
+    pub customer: usize,
+    pub attributes: IndexMap<String, String>,
+    pub answer: String,
     /// Missing until the answer is scored.
     #[serde(flatten)]
-    score: Option<Score>,
+    pub score: Option<Score>,
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-struct Score {
-    distribution: Distribution,
-    expected_rating: f64,
+pub struct Score {
+    pub distribution: Distribution,
+    pub expected_rating: f64,
 }
 
 impl Score {
@@ -594,7 +599,8 @@ fn civil_date(days: i64) -> String {
 /// Read the data file, skipping a last line cut short by an interruption.
 /// A customer saved twice (unscored, then scored) keeps one line, the scored
 /// one; two different answers for one customer are an error.
-fn load_records(path: &Path) -> Result<Vec<SavedAnswer>> {
+#[doc(hidden)]
+pub fn load_records(path: &Path) -> Result<Vec<SavedAnswer>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -641,7 +647,8 @@ fn load_records(path: &Path) -> Result<Vec<SavedAnswer>> {
 
 /// Write the data file whole, through a temporary file, so an interruption
 /// never leaves it half written.
-fn write_records(path: &Path, records: &[SavedAnswer]) -> Result<()> {
+#[doc(hidden)]
+pub fn write_records(path: &Path, records: &[SavedAnswer]) -> Result<()> {
     let tmp = path.with_extension("jsonl.tmp");
     let mut out = std::io::BufWriter::new(
         std::fs::File::create(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?,
