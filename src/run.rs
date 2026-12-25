@@ -338,7 +338,7 @@ pub fn run(
             eprintln!(
                 "warning: these {} calls are billed to the API key in the {variable} environment \
                  variable, not to your subscription. To use your subscription, press Ctrl-C, \
-                 remove that variable and start again.",
+                 remove that variable and run the same command with --resume.",
                 jobs.len()
             );
         }
