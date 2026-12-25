@@ -456,6 +456,33 @@ fn resume_survives_a_last_line_cut_short_by_an_interruption() {
     assert_eq!(read_data(&data).len(), 20);
 }
 
+/// Issue #21: the interruption fell between the two bytes of an `é`, so the file's end is not
+/// valid text.
+#[test]
+fn an_answer_cut_inside_an_accent_can_still_be_reported_and_resumed() {
+    let f = Fixture::new(&run_file("scorer = \"fake\"\ncustomers_per_concept = 10"));
+    assert!(!run_with(&f, &["--fake-fail-after", "5"]).status.success());
+    let first_calls = calls(&f).len();
+    let data = f.path("out/answers.jsonl");
+    let mut bytes = std::fs::read(&data).unwrap();
+    bytes.extend_from_slice("{\"concept\":\"Mint toothpaste\",\"answer\":\"Bonne idé".as_bytes());
+    bytes.pop();
+    std::fs::write(&data, bytes).unwrap();
+
+    let output = Command::cargo_bin("synthetic-customers")
+        .unwrap()
+        .arg("report")
+        .arg(f.path("out"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "report: {}", stderr(&output));
+
+    let output = run_with(&f, &["--resume"]);
+    assert!(output.status.success(), "resume: {}", stderr(&output));
+    assert_eq!(calls(&f).len(), first_calls + 15);
+    assert_eq!(read_data(&data).len(), 20);
+}
+
 #[test]
 fn resume_refuses_a_changed_run_file() {
     let f = Fixture::new(&run_file("scorer = \"fake\"\ncustomers_per_concept = 10"));
