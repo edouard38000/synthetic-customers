@@ -336,9 +336,10 @@ pub fn run(
         );
         if let Some(variable) = setup.respondent.paying_key() {
             eprintln!(
-                "warning: these {} calls are billed to the API key in the {variable} environment \
-                 variable, not to your subscription. To use your subscription, press Ctrl-C, \
-                 remove that variable and run the same command with --resume.",
+                "warning: these {} calls, and any that have to be made again, are billed to the \
+                 API key in the {variable} environment variable, not to your subscription. To use \
+                 your subscription, press Ctrl-C, remove that variable and run the same command \
+                 with --resume.",
                 jobs.len()
             );
         }
