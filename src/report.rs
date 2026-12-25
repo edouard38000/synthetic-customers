@@ -57,7 +57,7 @@ pub const CREDITS: [&str; 2] = [
 #[derive(Debug, Clone)]
 pub struct ConceptResult {
     pub concept: String,
-    /// The text the customers read.
+    /// The text the customers read, its lines ending in `\n`.
     pub text: String,
     /// The image's file name, without its folders: the report is passed on.
     pub image: Option<String>,
@@ -158,7 +158,7 @@ pub fn analyse(
         let ratings: Vec<f64> = rows.iter().map(|r| r.expected_rating).collect();
         concepts.push(ConceptResult {
             concept: c.name.clone(),
-            text: c.text.trim().to_string(),
+            text: c.text.trim().replace("\r\n", "\n").replace('\r', "\n"),
             image: c
                 .image
                 .as_deref()
@@ -496,19 +496,21 @@ pub fn markdown(a: &Analysis) -> String {
     let _ = writeln!(md, "## What was tested\n");
     let _ = writeln!(md, "{TESTED}\n");
     for c in &a.concepts {
-        let _ = writeln!(md, "### {}\n", c.concept);
-        for line in c.text.lines() {
+        let _ = writeln!(md, "### {}\n", escape_line(&c.concept));
+        // In a quote, typed text cannot start a section of the report. The two spaces at the end
+        // of a line keep the next one below it.
+        for line in escape_tags(&c.text).split('\n') {
             let _ = writeln!(md, "> {line}  ");
         }
         let _ = writeln!(md);
         if let Some(image) = &c.image {
-            let _ = writeln!(md, "Shown with an image: {image}\n");
+            let _ = writeln!(md, "Shown with an image: {}\n", escape_line(image));
         }
     }
     let _ = writeln!(md, "## Who was asked\n");
     let _ = writeln!(md, "{}\n", asked(a));
     for line in &a.customer_mix {
-        let _ = writeln!(md, "- {line}");
+        let _ = writeln!(md, "- {}", escape_line(line));
     }
 
     let _ = writeln!(md, "\n## Purchase intent per Concept\n");
@@ -649,11 +651,7 @@ fn write_quotes(md: &mut String, title: &str, quotes: &[Quote]) {
         } else {
             format!(" ({})", q.who)
         };
-        let text = q
-            .text
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('`', "'");
+        let text = escape_tags(&q.text).replace('`', "'");
         let _ = writeln!(md, "> \"{text}\"{who}\n");
     }
 }
@@ -702,6 +700,16 @@ pub fn ranking_summary(ranked: &[&ConceptResult]) -> String {
         tied.extend(first.too_close_to.iter().cloned());
         format!("Too close to call for first place: {}.", tied.join(", "))
     }
+}
+
+/// Text from a person or an AI, with no HTML tag left in it.
+fn escape_tags(text: &str) -> String {
+    text.replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The same, on one line.
+fn escape_line(text: &str) -> String {
+    escape_tags(text).replace(['\n', '\r'], " ")
 }
 
 fn escape_cell(text: &str) -> String {
