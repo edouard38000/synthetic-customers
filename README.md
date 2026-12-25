@@ -36,6 +36,7 @@
       <ul>
         <li><a href="#prerequisites">Prerequisites</a></li>
         <li><a href="#installation">Installation</a></li>
+        <li><a href="#if-a-command-is-not-found">If a command is not found</a></li>
       </ul>
     </li>
     <li><a href="#usage">Usage</a></li>
@@ -48,6 +49,10 @@
 </details>
 
 ## About The Project
+
+> **You need the `claude` command** (Claude Code in the terminal), logged in. The Claude desktop app
+> alone does not install it. One pasted command then installs everything else:
+> see [Getting Started](#getting-started).
 
 You describe a product idea and who it is for. The tool draws a set of **Synthetic customers**
 (AI-played personas, built from a **Customer mix** of ages, genders, incomes and regions that you
@@ -66,8 +71,9 @@ The project is two parts that work together:
 
 - a **command-line tool** (`synthetic-customers`, written in Rust) that runs the survey and
   writes the report;
-- a **skill** for Claude Code and Codex (`skills/synthetic-customers/`) that lets you do all of
-  it in plain words: describe the idea, confirm the Customer mix, and read the report back.
+- a **skill** for Claude Code (`skills/synthetic-customers/`) that lets you do all of it in plain
+  words: describe the idea, confirm the Customer mix, and read the report back. It is written for
+  Codex too, but that is [not tested yet](#what-this-is-and-isnt).
 
 ### What this is, and isn't
 
@@ -83,7 +89,10 @@ The project is two parts that work together:
 - **Gender and region are not reported.** They shape who the Synthetic customers are, but the
   paper found the method doesn't reproduce real differences by gender or region, so the report
   breaks results down by age and income only.
-- **Cowork is not tested yet.** The skill is written for Claude Code and Codex.
+- **It works in English.** The default Scorer compares each answer with reference sentences written
+  in English, so describe your idea in English.
+- **Codex and Cowork are not tested yet.** The tool and the skill are written for Codex too, but no
+  survey with Codex has ever been completed. Use Claude Code for now.
 
 ### Built With
 
@@ -93,7 +102,7 @@ The project is two parts that work together:
   [hf-hub](https://github.com/huggingface/hf-hub), to run the local Scorer
 - [bge-small-en-v1.5](https://huggingface.co/BAAI/bge-small-en-v1.5) (BAAI, MIT licence), the
   local Scorer's embedding model
-- `claude -p` (Claude Code) or `codex exec` (Codex) to play the customers
+- `claude -p` (Claude Code) to play the customers, or `codex exec` (Codex, not tested yet)
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -101,65 +110,58 @@ The project is two parts that work together:
 
 ### Prerequisites
 
-- **Claude Code or Codex**, installed and logged in. Every Synthetic customer is one call made
-  through your own Claude or Codex subscription, and counts against its usage limit.
+- **The `claude` command**, logged in. This is Claude Code in the terminal, and the Claude desktop
+  app alone does not install it. Get it with the
+  [one-line installer](https://code.claude.com/docs/en/setup), then run `claude` once to log in.
+  Every Synthetic customer is one call made through your own Claude subscription, and counts
+  against its usage limit.
+- **No `ANTHROPIC_API_KEY` in your terminal**, unless you want to pay for the calls that way. If it
+  is set, Claude Code bills that key for every call instead of your subscription. To use the
+  subscription, run `unset ANTHROPIC_API_KEY` first (in PowerShell,
+  `Remove-Item Env:ANTHROPIC_API_KEY`).
 - About 130 MB of disk for the local Scorer's model, downloaded once.
-- **No API key.** The default Scorer runs on your computer, needs no account or key, and works
+- **No API key needed.** The default Scorer runs on your computer, needs no account or key, and works
   offline once its model is downloaded. Two optional hosted Scorers (OpenAI, Voyage AI) use your
   own key, set as an environment variable; see [docs/scorer.md](docs/scorer.md).
 - Rust is only needed if you build from source.
 
 ### Installation
 
-**1. The command-line tool.** Prebuilt binaries for macOS (Apple Silicon and Intel), Linux x86_64
-and Windows x86_64 are published on the
-[releases page](https://github.com/edouard38000/synthetic-customers/releases). The install
-scripts pick the right one, check its checksum and install it for your user only (no sudo, no
-admin).
+One pasted command installs both parts, the command-line tool and the skill for Claude Code. It needs
+no git, no sudo and no administrator rights. Paste it again later to update.
 
-macOS or Linux (installs to `~/.local/bin`):
+On macOS or Linux, in the Terminal:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/edouard38000/synthetic-customers/main/install.sh | sh
 ```
 
-Windows, in PowerShell:
+On Windows, in PowerShell:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/edouard38000/synthetic-customers/main/install.ps1 | iex"
 ```
 
-Or from source, with Rust installed:
+The script checks the download, starts the tool once to be sure that it runs on your computer, and
+says what it put where. If you had changed the skill, your copy is kept and the script says where.
+Then:
 
-```bash
-cargo install --git https://github.com/edouard38000/synthetic-customers
-```
+1. If the script says that a folder is not on your PATH (the list of folders your terminal looks for
+   commands in), paste the line it shows and open a new terminal window.
+2. If Claude Code is open, restart it so that it finds the skill.
+3. [Describe your idea](#with-the-skill). The first time, the skill also downloads the local Scorer's
+   model.
 
-More options (pinning a version, the install folder, platforms without a prebuilt binary) are in
-[docs/install.md](docs/install.md).
+[docs/install.md](docs/install.md) shows how to install by hand, pick a version or a folder, or build
+from source (Linux on ARM and Alpine Linux need that).
 
-Then download the local Scorer's model once:
+### If a command is not found
 
-```bash
-synthetic-customers setup
-```
-
-**2. The skill.** Copy the `skills/synthetic-customers/` folder to where your assistant reads
-skills:
-
-```bash
-git clone https://github.com/edouard38000/synthetic-customers.git
-mkdir -p ~/.claude/skills ~/.codex/skills
-
-# Claude Code
-cp -R synthetic-customers/skills/synthetic-customers ~/.claude/skills/
-
-# Codex
-cp -R synthetic-customers/skills/synthetic-customers ~/.codex/skills/
-```
-
-Use `.claude/skills/` inside a project instead to make the skill available only there. The skill
-checks for the tool itself and offers to install it if it is missing.
+- **`claude`**: Claude Code is not installed for the terminal, or its folder is not on your PATH. Run
+  its [one-line installer](https://code.claude.com/docs/en/setup). If that doesn't help, see
+  [Claude Code's own fix](https://code.claude.com/docs/en/troubleshoot-install#command-not-found-claude-after-installation).
+- **`synthetic-customers`**: open a new terminal window first. If it is still not found, paste the
+  install command again: it shows the exact line that adds the folder to your PATH.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -167,7 +169,7 @@ checks for the tool itself and offers to install it if it is missing.
 
 ### With the skill
 
-In Claude Code or Codex, describe the idea in plain words, for example:
+In Claude Code, describe the idea in plain words and in English, for example:
 
 > Would parents in the US buy an oat bar for kids at $4.99, or does $3.99 sell better?
 
@@ -188,12 +190,13 @@ The skill then:
 ### With the command line
 
 The skill writes a run file for you. You can also write one yourself; the fields are listed in
-[the run-file reference](skills/synthetic-customers/reference/run-file.md).
+[the run-file reference](skills/synthetic-customers/reference/run-file.md). Before the first run,
+`synthetic-customers setup` downloads the local Scorer's model once.
 
 ```toml
 # oat-bar.toml
 customers_per_concept = 200
-respondent = "claude"   # or "codex"
+respondent = "claude"   # or "codex", not tested yet
 model = "haiku"         # haiku, sonnet or opus; Claude only
 concurrency = 8
 scorer = "local"
@@ -266,11 +269,12 @@ comparison, the gold set and the test that guards these numbers are in
 - [x] Local Scorer that needs no key, checked against a gold set
 - [x] OpenAI and Voyage AI Scorers, with keys from environment variables only
 - [x] Report with ranking, age and income breakdowns, quotes, limits and an HTML page
-- [x] Skill for Claude Code and Codex
-- [x] Prebuilt binaries and install scripts for macOS, Linux x86_64 and Windows x86_64
+- [x] Skill for Claude Code
+- [x] Prebuilt binaries for macOS, Linux x86_64 and Windows x86_64, and one command that installs the
+      tool and the skill
 - [ ] Measure the hosted Scorers against the gold set
 - [ ] Prebuilt binaries for Linux on ARM and musl Linux
-- [ ] Test the skill in Cowork
+- [ ] Complete a survey with Codex, and test the skill in Codex and Cowork
 
 See the [open issues](https://github.com/edouard38000/synthetic-customers/issues) for the full
 list of proposed features and known problems.

@@ -96,8 +96,8 @@ does_not_start() {
 	# An old glibc is named in the message. A Linux without glibc can't start the file at all,
 	# which the shell reports as 127.
 	if [ "$(uname -s)" = "Linux" ] && { [ "$1" -eq 127 ] || grep -q GLIBC_ "$2"; }; then
-		why="It needs a newer Linux, with glibc 2.35 or later (a system library), such as Ubuntu 22.04 or Debian 12.
-Alpine Linux does not have it.
+		why="It needs glibc 2.35 or later, a system library that Ubuntu 22.04, Debian 12 and newer systems have.
+Older systems and Alpine Linux do not have it.
 "
 	fi
 	cat "$2" >&2
