@@ -1,11 +1,14 @@
 //! A survey that meets trouble, through the binary: a dropped connection, a usage limit, a
-//! login problem. A stand-in `claude` or `codex` on the PATH plays the customers (the real ones
-//! are never called in tests); its errors are the ones their documentation or source gives.
+//! login problem, Ctrl-C. A stand-in `claude` or `codex` on the PATH plays the customers (the
+//! real ones are never called in tests); its errors are the ones their documentation or source
+//! gives.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// Two Concepts, so that a survey of two customers makes four calls.
@@ -54,8 +57,9 @@ impl Survey {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn run(&self, extra: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_synthetic-customers"))
+    fn command(&self, extra: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_synthetic-customers"));
+        command
             .arg("run")
             .arg(self.path("run.toml"))
             .arg("--out")
@@ -64,9 +68,12 @@ impl Survey {
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.path("bin").display()),
-            )
-            .output()
-            .unwrap()
+            );
+        command
+    }
+
+    fn run(&self, extra: &[&str]) -> Output {
+        self.command(extra).output().unwrap()
     }
 
     fn lines(&self, name: &str) -> usize {
@@ -160,4 +167,119 @@ fn the_concepts_words_are_not_taken_for_an_error() {
     assert_eq!(s.lines("calls"), 1, "{err}");
     assert!(err.contains("ERROR: A new kind of error"), "{err}");
     assert!(!err.contains("overloaded parents"), "{err}");
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "waited too long: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What the terminal sends to the program in front.
+fn press_ctrl_c(program: &Child) {
+    let pid = program.id().to_string();
+    let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    assert!(sent.success());
+}
+
+/// Whether a process still runs: one that has ended can stay in the list for a moment (state Z).
+fn runs(pid: &str) -> bool {
+    let list = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .unwrap();
+    let state = String::from_utf8_lossy(&list.stdout).trim().to_string();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// Each call has its own process group, so the terminal's Ctrl-C reaches this program only.
+#[test]
+fn ctrl_c_stops_the_running_calls_cleans_up_and_says_how_to_go_on() {
+    let s = Survey::new("customers_per_concept = 3\nconcurrency = 3");
+    // The Mint customers answer. The Charcoal calls start a program of their own and carry on
+    // when they are asked to stop (for a minute at most, in case this test fails).
+    s.stand_in(
+        "claude",
+        "case \"$(cat)\" in *mint*) echo 'I would buy it, 4.'; exit 0;; esac\n\
+         trap 'echo asked >> \"$dir/asked-to-stop\"' TERM\n\
+         sleep 60 &\n\
+         echo \"$$ $!\" >> \"$dir/pids\"\n\
+         n=0; while [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done",
+    );
+    let tmp = s.path("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let survey = s
+        .command(&[])
+        .env("TMPDIR", &tmp)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("three calls run", || s.lines("pids") == 3);
+    press_ctrl_c(&survey);
+    // Again, as people do: it must not end the program before the calls are stopped.
+    std::thread::sleep(Duration::from_millis(300));
+    press_ctrl_c(&survey);
+
+    let output = survey.wait_with_output().unwrap();
+    let err = stderr(&output);
+    // Ended by Ctrl-C (signal 2), so a shell loop over several run files stops too.
+    assert_eq!(output.status.signal(), Some(2), "{err}");
+    let last = err.lines().last().unwrap_or_default();
+    assert!(
+        last.contains("3 of 6 Synthetic customers answered"),
+        "{err}"
+    );
+    assert!(last.contains("Ctrl-C"), "{err}");
+    assert!(last.contains("--resume"), "{err}");
+    let pids = std::fs::read_to_string(s.path("pids")).unwrap();
+    for pid in pids.split_whitespace() {
+        wait_until("a call is stopped", || !runs(pid));
+    }
+    assert_eq!(s.lines("asked-to-stop"), 3, "asked before they are forced");
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "folders left");
+
+    s.stand_in("claude", &format!("{COUNT}echo 'No thanks, 1.'"));
+    let output = s.run(&["--resume"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(s.lines("calls"), 3, "only the missing customers");
+    assert_eq!(s.lines("out/answers.jsonl"), 6);
+}
+
+/// Here the Scorer is asked for the Anchor sets and never answers.
+#[test]
+fn ctrl_c_ends_the_program_at_once_when_no_customer_is_being_asked() {
+    let s = Survey::new("customers_per_concept = 2");
+    let run_file = std::fs::read_to_string(s.path("run.toml")).unwrap();
+    std::fs::write(
+        s.path("run.toml"),
+        run_file.replace("\"fake\"", "\"openai\""),
+    )
+    .unwrap();
+    s.stand_in("claude", COUNT);
+    let scorer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut survey = s
+        .command(&[])
+        .env("OPENAI_API_KEY", "sk-test")
+        .env(
+            "SYNTHETIC_CUSTOMERS_SCORER_URL",
+            format!("http://{}/v1/embeddings", scorer.local_addr().unwrap()),
+        )
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _request = scorer.accept().unwrap();
+    press_ctrl_c(&survey);
+    let mut ended = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ended.is_none() && Instant::now() < deadline {
+        ended = survey.try_wait().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = survey.kill();
+    let _ = survey.wait();
+    assert_eq!(ended.and_then(|status| status.signal()), Some(2));
+    assert_eq!(s.lines("calls"), 0);
 }
