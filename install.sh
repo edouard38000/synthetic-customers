@@ -1,10 +1,12 @@
 #!/bin/sh
-# Install the synthetic-customers command on macOS or Linux.
+# Install synthetic-customers on macOS or Linux: the command and its skill.
 #
 #   curl -fsSL https://raw.githubusercontent.com/edouard38000/synthetic-customers/main/install.sh | sh
 #
 # Downloads the prebuilt binary for this computer from the GitHub release,
-# checks its SHA-256 checksum, and copies it to ~/.local/bin (no sudo).
+# checks its SHA-256 checksum, starts it once, and copies it to ~/.local/bin
+# (no sudo). Then copies the skill of the same release to ~/.claude/skills, and
+# to ~/.agents/skills if Codex is on this computer. Run it again to update.
 #
 # Optional settings (environment variables):
 #   SYNTHETIC_CUSTOMERS_VERSION      release tag to install, e.g. v0.1.0 (default: latest)
@@ -124,6 +126,7 @@ copy_skill() {
 	fi
 	mkdir -p "$2"
 	cp -R "$1" "$dest"
+	say "Installed its skill in $2"
 }
 
 main() {
@@ -134,6 +137,7 @@ main() {
 	target=$(detect_target)
 	version="${SYNTHETIC_CUSTOMERS_VERSION:-latest}"
 	install_dir="${SYNTHETIC_CUSTOMERS_INSTALL_DIR:-$HOME/.local/bin}"
+	claude_skills="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"
 	archive="$BIN-$target.tar.gz"
 
 	if [ "$version" = "latest" ]; then
@@ -154,6 +158,8 @@ main() {
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 
+	say "Installing $BIN for you only (no sudo): a command in $install_dir and a skill in $claude_skills"
+	say ""
 	say "Downloading $BIN ($version) for $target..."
 	download "$base/$archive" "$tmp/$archive" ||
 		fail "could not download $base/$archive (is there a published release $version?)
@@ -190,15 +196,22 @@ $TRY_AGAIN"
 	tar -xzf "$tmp/source.tar.gz" -C "$tmp"
 
 	# Everything is here and works: from now on things change.
-	mv -f "$staged" "$install_dir/$BIN"
-	copy_skill "$tmp/$BIN-$installed/skills/$BIN" "$HOME/.claude/skills"
-
 	say ""
-	say "Installed $BIN to $install_dir/$BIN"
+	mv -f "$staged" "$install_dir/$BIN"
+	say "Installed $BIN $installed in $install_dir"
+	skill="$tmp/$BIN-$installed/skills/$BIN"
+	copy_skill "$skill" "$claude_skills"
+	if command -v codex >/dev/null 2>&1; then
+		codex_skills="$HOME/.agents/skills"
+		# The README used to name this older folder: update that copy, so there are never two.
+		if [ -e "$HOME/.codex/skills/$BIN" ]; then
+			codex_skills="$HOME/.codex/skills"
+		fi
+		copy_skill "$skill" "$codex_skills"
+	fi
+
 	case ":${PATH:-}:" in
-	*":$install_dir:"*)
-		say "Run '$BIN --help' to get started."
-		;;
+	*":$install_dir:"*) ;;
 	*)
 		rc=""
 		case "${SHELL:-}" in
@@ -214,7 +227,7 @@ $TRY_AGAIN"
 		line="export PATH=\"$install_dir:\$PATH\""
 		say ""
 		if [ -n "$rc" ]; then
-			say "$install_dir is not on your PATH yet. To add it, run:"
+			say "$install_dir is not on your PATH yet (the folders your terminal looks for commands in). To add it, run:"
 			say ""
 			say "  echo '$line' >> \"$rc\""
 		else
@@ -227,6 +240,21 @@ $TRY_AGAIN"
 		say "  $install_dir/$BIN --help"
 		;;
 	esac
+
+	if ! command -v claude >/dev/null 2>&1 && ! command -v codex >/dev/null 2>&1 &&
+		[ ! -x "$install_dir/claude" ]; then
+		say ""
+		say "The 'claude' command was not found. $BIN needs it to ask the customers, and the"
+		say "Claude desktop app alone does not install it. To install it, run:"
+		say ""
+		say "  curl -fsSL https://claude.ai/install.sh | bash"
+		say ""
+		say "then run 'claude' once to log in."
+	fi
+
+	say ""
+	say "If Claude Code or Codex is open, restart it so that it finds the skill."
+	say "Then describe your idea there in plain words, in English."
 }
 
 main "$@"

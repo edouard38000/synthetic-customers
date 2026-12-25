@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -150,17 +151,18 @@ impl Computer {
 
     /// Pastes the install command from the README into a bash terminal.
     fn install(&self) -> Output {
-        self.install_from("/bin/bash")
+        self.install_with("SHELL", "/bin/bash")
     }
 
-    fn install_from(&self, shell: &str) -> Output {
+    /// The same, in a terminal where a setting (an environment variable) has this value.
+    fn install_with(&self, setting: &str, value: impl AsRef<OsStr>) -> Output {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
         Command::new("/bin/sh")
             .stdin(fs::File::open(script).unwrap())
             .env_clear()
             .env("HOME", self.path("home"))
             .env("PATH", self.path("bin"))
-            .env("SHELL", shell)
+            .env(setting, value)
             .env("TMPDIR", self.path("tmp"))
             .env("GITHUB", self.path("github"))
             .output()
@@ -402,7 +404,7 @@ fn a_download_that_is_missing_or_damaged_installs_nothing() {
 fn a_folder_that_is_not_on_the_path_comes_with_the_line_that_fixes_it() {
     for (shell, startup_file) in [("/bin/bash", ".bashrc"), ("/usr/bin/zsh", ".zshrc")] {
         let computer = Computer::new();
-        let run = computer.install_from(shell);
+        let run = computer.install_with("SHELL", shell);
         let said = String::from_utf8(run.stdout).unwrap();
         assert!(said.contains("not on your PATH"), "{said}");
 
@@ -455,4 +457,36 @@ fn codex_gets_the_skill_only_when_it_is_on_this_computer() {
         computer.read(".agents/skills/synthetic-customers/SKILL.md"),
         "skill 9.8.7, in this release\n"
     );
+}
+
+#[test]
+fn a_skill_copied_by_hand_to_the_older_codex_folder_is_updated_there() {
+    let computer = Computer::new();
+    let by_hand = ".codex/skills/synthetic-customers";
+    fs::create_dir_all(computer.home(by_hand)).unwrap();
+    fs::write(computer.home(by_hand).join("SKILL.md"), "older skill\n").unwrap();
+    computer.add_command("codex", "#!/bin/sh\n");
+
+    computer.install_ok();
+
+    assert_eq!(
+        computer.read(&format!("{by_hand}/SKILL.md")),
+        "skill 9.8.7, in this release\n"
+    );
+    // Codex reads both folders, and would show the skill twice.
+    assert!(!computer.home(".agents").exists());
+}
+
+#[test]
+fn the_skill_goes_where_claude_code_was_told_to_keep_its_files() {
+    let computer = Computer::new();
+
+    let run = computer.install_with("CLAUDE_CONFIG_DIR", computer.home("work-claude"));
+
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        computer.read("work-claude/skills/synthetic-customers/SKILL.md"),
+        "skill 9.8.7, in this release\n"
+    );
+    assert!(!computer.home(".claude").exists());
 }
