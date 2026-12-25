@@ -1,5 +1,6 @@
-//! What happens before anyone is asked: finding `claude` or `codex`. A stand-in
-//! program plays the customers (the real ones are never called in tests).
+//! What happens before anyone is asked: finding `claude` or `codex`, and saying
+//! so when an API key would pay for the calls. A stand-in program plays the
+//! customers (the real ones are never called in tests).
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -23,6 +24,9 @@ text = "A black toothpaste with activated charcoal."
 "woman" = 0.5
 "man" = 0.5
 "#;
+
+/// What the tests put in the variable that holds an API key.
+const KEY: &str = "zebra-giraffe-okapi";
 
 struct Survey {
     dir: TempDir,
@@ -78,11 +82,14 @@ impl Survey {
 
     /// Run the program in the survey's folder. The stand-in's folder is the
     /// only one on the PATH, so that no real `claude` or `codex` can be found.
-    fn run(&self, args: &[&str]) -> Output {
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_synthetic-customers"))
             .args(args)
             .current_dir(self.dir.path())
             .env("PATH", "bin")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("CODEX_API_KEY")
+            .envs(env.iter().copied())
             .output()
             .unwrap()
     }
@@ -109,7 +116,7 @@ fn printed(output: &Output) -> String {
 #[test]
 fn the_program_that_was_checked_is_the_one_that_answers() {
     let survey = Survey::new("claude");
-    let output = survey.run(&["run", "run.toml", "--out", "out"]);
+    let output = survey.run(&["run", "run.toml", "--out", "out"], &[]);
     assert!(output.status.success(), "{}", printed(&output));
     let calls = survey.calls();
     assert_eq!(calls.len(), 6, "{calls:?}");
@@ -117,5 +124,76 @@ fn the_program_that_was_checked_is_the_one_that_answers() {
     let ending = format!("--setting-sources {empty} --tools {empty}");
     for call in calls {
         assert!(call.ends_with(&ending), "{call}");
+    }
+}
+
+/// The lines that say an API key pays. No part of the key may be printed.
+fn key_warnings(output: &Output) -> Vec<String> {
+    let said = printed(output);
+    assert!(!KEY.split('-').any(|part| said.contains(part)), "{said}");
+    said.lines()
+        .filter(|l| l.starts_with("warning:") && l.contains("API key"))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn a_survey_says_how_many_calls_an_api_key_pays_for_and_goes_on() {
+    for (program, variable) in [("claude", "ANTHROPIC_API_KEY"), ("codex", "CODEX_API_KEY")] {
+        let survey = Survey::new(program);
+        let output = survey.run(&["run", "run.toml", "--out", "out"], &[(variable, KEY)]);
+        assert!(output.status.success(), "{}", printed(&output));
+        assert_eq!(survey.calls().len(), 6);
+        let warnings = key_warnings(&output);
+        assert_eq!(warnings.len(), 1, "{}", printed(&output));
+        assert!(warnings[0].contains(variable), "{}", warnings[0]);
+        assert!(warnings[0].contains("6 calls"), "{}", warnings[0]);
+
+        // A resume pays for the missing customers only.
+        let data = survey.path("out").join("answers.jsonl");
+        let answers = std::fs::read_to_string(&data).unwrap();
+        let four: Vec<&str> = answers.lines().take(4).collect();
+        std::fs::write(&data, four.join("\n") + "\n").unwrap();
+        let output = survey.run(
+            &["run", "run.toml", "--out", "out", "--resume"],
+            &[(variable, KEY)],
+        );
+        assert!(output.status.success(), "{}", printed(&output));
+        let warnings = key_warnings(&output);
+        assert_eq!(warnings.len(), 1, "{}", printed(&output));
+        assert!(warnings[0].contains("2 calls"), "{}", warnings[0]);
+    }
+}
+
+#[test]
+fn setup_says_when_an_api_key_would_pay() {
+    let survey = Survey::new("claude");
+    // The model cannot be saved in a file, so nothing is downloaded here:
+    // `setup` stops after its first lines.
+    let model = ("SYNTHETIC_CUSTOMERS_CACHE_DIR", "run.toml");
+    let output = survey.run(&["setup"], &[model, ("ANTHROPIC_API_KEY", KEY)]);
+    let said = printed(&output);
+    assert!(said.contains("can run with: claude"), "{said}");
+    let warnings = key_warnings(&output);
+    assert_eq!(warnings.len(), 1, "{said}");
+    assert!(warnings[0].contains("ANTHROPIC_API_KEY"), "{said}");
+
+    let output = survey.run(&["setup"], &[model]);
+    assert!(key_warnings(&output).is_empty(), "{}", printed(&output));
+}
+
+/// No key, an empty one (Claude Code then uses the subscription) or the key of
+/// a program that plays nobody here.
+#[test]
+fn there_is_no_warning_when_no_api_key_pays() {
+    let survey = Survey::new("claude");
+    for (out, key) in [
+        ("none", vec![]),
+        ("empty", vec![("ANTHROPIC_API_KEY", "")]),
+        ("other", vec![("CODEX_API_KEY", KEY)]),
+    ] {
+        let output = survey.run(&["run", "run.toml", "--out", out], &key);
+        assert!(output.status.success(), "{}", printed(&output));
+        assert!(key_warnings(&output).is_empty(), "{}", printed(&output));
     }
 }
