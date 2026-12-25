@@ -213,11 +213,11 @@ const CSS: &str = "\
 :root{color-scheme:light dark;--fg:#1d1d1f;--bg:#fff;--muted:#6b6b70;--rule:#d9d9de;--note:#fff6e0}\
 @media (prefers-color-scheme:dark){:root{--fg:#ececf0;--bg:#16161a;--muted:#a0a0a8;--rule:#38383f;--note:#2e2814}}\
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}\
-main{max-width:820px;margin:0 auto;padding:24px 16px 64px}\
+main{max-width:820px;margin:0 auto;padding:24px 16px 64px;overflow-wrap:break-word}\
 h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-bottom:1px solid var(--rule);padding-bottom:.2em}\
 table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.92em}\
 th,td{border-bottom:1px solid var(--rule);padding:6px 8px;text-align:left}\
-blockquote{margin:.5em 0;padding:.2em 1em;border-left:3px solid var(--rule);white-space:pre-line;overflow-wrap:break-word}\
+blockquote{margin:.5em 0;padding:.2em 1em;border-left:3px solid var(--rule);white-space:pre-line}\
 .note{background:var(--note);padding:10px 14px;border-radius:6px}.muted{color:var(--muted)}\
 svg{width:100%;height:auto;display:block}svg text{fill:var(--fg);font:12px system-ui,sans-serif}\
 .axis{stroke:var(--rule)}.band{stroke:var(--fg);stroke-width:2}\

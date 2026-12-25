@@ -659,11 +659,12 @@ fn write_quotes(md: &mut String, title: &str, quotes: &[Quote]) {
 /// The sentence above what was tested.
 pub const TESTED: &str = "The text of each Concept, as the Synthetic customers read it.";
 
-/// The sentence above the Customer mix.
+/// The sentence above the Customer mix. They are picked before the first question, so it is
+/// true for a run that stopped early too.
 pub fn asked(a: &Analysis) -> String {
     format!(
-        "{} Synthetic customers (people played by an AI) for each Concept, picked to match this \
-         Customer mix:",
+        "For each Concept, {} Synthetic customers (people played by an AI) were picked to match \
+         this Customer mix:",
         a.customers_per_concept
     )
 }
