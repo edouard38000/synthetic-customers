@@ -1,17 +1,19 @@
-//! The report: ranking with an uncertainty band, age and income breakdowns,
-//! quotes, the fixed limits section and run details. `analyse` computes
-//! everything once; `markdown` (here) and `report_html::html` render it.
+//! The report: ranking with an uncertainty band, what was tested and who was
+//! asked, age and income breakdowns, quotes, the fixed limits section and run
+//! details. `analyse` computes everything once; `markdown` (here) and
+//! `report_html::html` render it.
 //!
 //! Only age and income are broken down. The paper did not reproduce real
 //! differences by gender, region or ethnicity, so those are never presented
 //! as findings: the report names them as left out.
 
 use crate::anchors::RATINGS;
-use crate::customer_mix::Rng;
+use crate::customer_mix::{CustomerMix, Rng};
 use crate::run::AnswerRecord;
 use crate::run_file::{RespondentChoice, RunFile};
 use crate::ssr::Distribution;
 use std::fmt::Write;
+use std::path::Path;
 
 /// Bootstrap resamples over customers.
 pub const BOOTSTRAP_RESAMPLES: usize = 1000;
@@ -51,10 +53,14 @@ pub const CREDITS: [&str; 2] = [
      semantic-similarity-rating (Apache-2.0).",
 ];
 
-/// One Concept's place in the ranking.
+/// One Concept: what was tested and its place in the ranking.
 #[derive(Debug, Clone)]
 pub struct ConceptResult {
     pub concept: String,
+    /// The text the customers read, its lines ending in `\n`.
+    pub text: String,
+    /// The image's file name, without its folders: the report is passed on.
+    pub image: Option<String>,
     pub customers: usize,
     pub average: f64,
     pub spread: Distribution,
@@ -109,6 +115,8 @@ pub struct ConceptQuotes {
 
 pub struct Analysis {
     pub concepts: Vec<ConceptResult>,
+    /// Who was asked, one line per attribute: `age: 18-34 (25%), 35+ (75%)`.
+    pub customer_mix: Vec<String>,
     /// Concept names in rank order (Concepts without answers last).
     pub ranking: Vec<usize>,
     pub breakdowns: Vec<Breakdown>,
@@ -150,6 +158,12 @@ pub fn analyse(
         let ratings: Vec<f64> = rows.iter().map(|r| r.expected_rating).collect();
         concepts.push(ConceptResult {
             concept: c.name.clone(),
+            text: c.text.trim().replace("\r\n", "\n").replace('\r', "\n"),
+            image: c
+                .image
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned()),
             customers: n,
             average,
             spread,
@@ -206,6 +220,7 @@ pub fn analyse(
         answered: concepts.iter().map(|c| c.customers).sum(),
         planned: run_file.customers_per_concept * run_file.concepts.len(),
         concepts,
+        customer_mix: mix_lines(&run_file.customer_mix),
         ranking,
         breakdowns,
         left_out,
@@ -216,6 +231,23 @@ pub fn analyse(
         date: date.map(str::to_string),
         customers_per_concept: run_file.customers_per_concept,
     }
+}
+
+fn mix_lines(mix: &CustomerMix) -> Vec<String> {
+    mix.attributes()
+        .iter()
+        .map(|(attribute, values)| {
+            let shares: Vec<String> = values
+                .iter()
+                .map(|(value, share)| {
+                    let percent = format!("{:.1}", share * 100.0);
+                    let percent = percent.strip_suffix(".0").unwrap_or(&percent);
+                    format!("{value} ({percent}%)")
+                })
+                .collect();
+            format!("{attribute}: {}", shares.join(", "))
+        })
+        .collect()
 }
 
 /// 95% bootstrap band of the average over customers. Seeded from the run seed
@@ -461,7 +493,27 @@ pub fn markdown(a: &Analysis) -> String {
         );
     }
 
-    let _ = writeln!(md, "## Purchase intent per Concept\n");
+    let _ = writeln!(md, "## What was tested\n");
+    let _ = writeln!(md, "{TESTED}\n");
+    for c in &a.concepts {
+        let _ = writeln!(md, "### {}\n", escape_line(&c.concept));
+        // In a quote, typed text cannot start a section of the report. The two spaces at the end
+        // of a line keep the next one below it.
+        for line in escape_tags(&c.text).split('\n') {
+            let _ = writeln!(md, "> {line}  ");
+        }
+        let _ = writeln!(md);
+        if let Some(image) = &c.image {
+            let _ = writeln!(md, "Shown with an image: {}\n", escape_line(image));
+        }
+    }
+    let _ = writeln!(md, "## Who was asked\n");
+    let _ = writeln!(md, "{}\n", asked(a));
+    for line in &a.customer_mix {
+        let _ = writeln!(md, "- {}", escape_line(line));
+    }
+
+    let _ = writeln!(md, "\n## Purchase intent per Concept\n");
     let _ = writeln!(
         md,
         "| Concept | Customers | Average Purchase intent | 1 | 2 | 3 | 4 | 5 |"
@@ -599,13 +651,22 @@ fn write_quotes(md: &mut String, title: &str, quotes: &[Quote]) {
         } else {
             format!(" ({})", q.who)
         };
-        let text = q
-            .text
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('`', "'");
+        let text = escape_tags(&q.text).replace('`', "'");
         let _ = writeln!(md, "> \"{text}\"{who}\n");
     }
+}
+
+/// The sentence above what was tested.
+pub const TESTED: &str = "The text of each Concept, as the Synthetic customers read it.";
+
+/// The sentence above the Customer mix. They are picked before the first question, so it is
+/// true for a run that stopped early too.
+pub fn asked(a: &Analysis) -> String {
+    format!(
+        "For each Concept, {} Synthetic customers (people played by an AI) were picked to match \
+         this Customer mix:",
+        a.customers_per_concept
+    )
 }
 
 /// The ranking table's last column.
@@ -640,6 +701,16 @@ pub fn ranking_summary(ranked: &[&ConceptResult]) -> String {
         tied.extend(first.too_close_to.iter().cloned());
         format!("Too close to call for first place: {}.", tied.join(", "))
     }
+}
+
+/// Text from a person or an AI, with no HTML tag left in it.
+fn escape_tags(text: &str) -> String {
+    text.replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// The same, on one line.
+fn escape_line(text: &str) -> String {
+    escape_tags(text).replace(['\n', '\r'], " ")
 }
 
 fn escape_cell(text: &str) -> String {

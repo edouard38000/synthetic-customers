@@ -396,6 +396,206 @@ fn html_is_one_offline_file_with_svg_charts_and_escaped_text() {
     );
 }
 
+/// Every colour a Concept has in the HTML page: its bar in the ranking (the first chart), then
+/// each legend entry and each bar of the age and income charts.
+fn colours(html: &str, concept: &str) -> Vec<String> {
+    let ranking = &html[html.find(&format!(">{concept}</text>")).unwrap()..];
+    let bar = ranking.find("fill=\"").unwrap() + "fill=\"".len();
+    let mut colours = vec![ranking[bar..bar + 7].to_string()];
+    for marker in [
+        format!("\"></i>{concept}<"),
+        format!("\"><title>{concept}: "),
+    ] {
+        colours.extend(
+            html.match_indices(&marker)
+                .map(|(at, _)| html[at - 7..at].to_string()),
+        );
+    }
+    colours
+}
+
+#[test]
+fn a_concept_keeps_its_colour_in_every_chart() {
+    // The first Concept in the run file comes last in the ranking.
+    let f = Fixture::new(&format!(
+        "scorer = \"fake\"\nseed = 5\ncustomers_per_concept = 60\n\
+         [[concepts]]\nname = \"Charcoal toothpaste\"\ntext = \"Black, with charcoal.\"\n\
+         [[concepts]]\nname = \"Mint toothpaste\"\ntext = \"Real mint leaves.\"\n{MIX}"
+    ));
+    ok(&f.run(&["--html"]));
+    assert!(f.md().contains("| 1 | Mint toothpaste |"), "{}", f.md());
+    let html = std::fs::read_to_string(f.path("out/report.html")).unwrap();
+    let charcoal = colours(&html, "Charcoal toothpaste");
+    let mint = colours(&html, "Mint toothpaste");
+    for concept in [&charcoal, &mint] {
+        // The ranking, two legends, and a bar for each of the six age and income groups.
+        assert!(concept.len() >= 9, "{concept:?}");
+        assert!(concept.iter().all(|c| *c == concept[0]), "{concept:?}");
+    }
+    assert_ne!(charcoal[0], mint[0]);
+}
+
+type Matrix = [[f64; 3]; 3];
+
+fn times(m: Matrix, v: [f64; 3]) -> [f64; 3] {
+    m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
+}
+
+/// Linear RGB of a `#rrggbb` colour.
+fn linear(hex: &str) -> [f64; 3] {
+    [1, 3, 5].map(|i| {
+        let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    })
+}
+
+/// How well a colour stands out from another (WCAG contrast ratio, 1 to 21).
+fn contrast(a: &str, b: &str) -> f64 {
+    let light = |hex| times([[0.2126, 0.7152, 0.0722]; 3], linear(hex))[0] + 0.05;
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+}
+
+/// How different two colours look to `eyes`: 100 times their distance in OKLab, a colour space
+/// made so that equal distances look equally different.
+fn difference(a: &str, b: &str, eyes: Matrix) -> f64 {
+    let lab = |hex| {
+        let seen = times(eyes, linear(hex)).map(|c| c.clamp(0.0, 1.0));
+        let lms = times(
+            [
+                [0.4122214708, 0.5363325363, 0.0514459929],
+                [0.2119034982, 0.6806995451, 0.1073969566],
+                [0.0883024619, 0.2817188376, 0.6299787005],
+            ],
+            seen,
+        );
+        times(
+            [
+                [0.2104542553, 0.7936177850, -0.0040720468],
+                [1.9779984951, -2.4285922050, 0.4505937099],
+                [0.0259040371, 0.7827717662, -0.8086757660],
+            ],
+            lms.map(f64::cbrt),
+        )
+    };
+    let (a, b) = (lab(a), lab(b));
+    100.0 * (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2])
+}
+
+const ALL_COLOURS: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+/// The two common kinds of colour blindness (Machado, Oliveira and Fernandes, 2009): no red
+/// cones, no green cones.
+const NO_RED: Matrix = [
+    [0.152286, 1.052583, -0.204868],
+    [0.114503, 0.786281, 0.099216],
+    [-0.003882, -0.048116, 1.051998],
+];
+const NO_GREEN: Matrix = [
+    [0.367322, 0.860646, -0.227968],
+    [0.280085, 0.672501, 0.047413],
+    [-0.011820, 0.042940, 0.968881],
+];
+
+#[test]
+fn any_two_concepts_can_be_told_apart_by_colour() {
+    let names: Vec<String> = (1..=10).map(|i| format!("Idea {i}")).collect();
+    let concepts: String = names
+        .iter()
+        .map(|n| format!("[[concepts]]\nname = \"{n}\"\ntext = \"One idea.\"\n"))
+        .collect();
+    let f = Fixture::new(&format!(
+        "scorer = \"fake\"\ncustomers_per_concept = 2\n{concepts}{MIX}"
+    ));
+    let answers: serde_json::Map<String, Value> = names
+        .iter()
+        .map(|n| (n.clone(), serde_json::json!(["3 Maybe."])))
+        .collect();
+    std::fs::write(f.path("answers.json"), Value::from(answers).to_string()).unwrap();
+    ok(&f.run(&["--html"]));
+    let html = std::fs::read_to_string(f.path("out/report.html")).unwrap();
+    let all: Vec<String> = names.iter().map(|n| colours(&html, n)[0].clone()).collect();
+    let (own, last) = all.split_at(8);
+    for (i, a) in own.iter().enumerate() {
+        for page in ["#ffffff", "#16161a"] {
+            assert!(contrast(a, page) >= 3.0, "{a} is faint on {page}");
+        }
+        // Every pair, not only neighbours: the ranking can put any two side by side.
+        for b in &own[..i] {
+            for (eyes, least) in [(ALL_COLOURS, 15.0), (NO_RED, 8.0), (NO_GREEN, 8.0)] {
+                let d = difference(a, b, eyes);
+                assert!(d >= least, "{a} and {b} are {d:.1} apart, under {least}");
+            }
+        }
+    }
+    // After the eighth, a colour would have to come back and mean a second Concept.
+    assert_eq!(last[0], last[1]);
+    assert!(!own.contains(&last[0]), "{all:?}");
+}
+
+#[test]
+fn both_reports_show_what_was_tested_and_who_was_asked() {
+    let f = Fixture::new(&format!(
+        "scorer = \"fake\"\nseed = 5\ncustomers_per_concept = 60\n\
+         [[concepts]]\nname = \"Mint toothpaste\"\nimage = \"my pictures/mint.png\"\n\
+         text = \"\"\"\nReal mint leaves, 75 ml.\n\
+         Price: $4.99 <b>only</b> & no plastic.\n\"\"\"\n\
+         [[concepts]]\nname = \"Charcoal toothpaste\"\ntext = \"The same tube at $3.99.\"\n{MIX}"
+    ));
+    std::fs::create_dir(f.path("my pictures")).unwrap();
+    std::fs::write(f.path("my pictures/mint.png"), "nobody looks at it here").unwrap();
+    ok(&f.run(&["--html"]));
+    let html_file = || std::fs::read_to_string(f.path("out/report.html")).unwrap();
+    let (md, html) = (f.md(), html_file());
+    for (report, facts) in [
+        (
+            &md,
+            [
+                "\n## What was tested\n",
+                "\n### Mint toothpaste\n\n> Real mint leaves, 75 ml.",
+                "\n> Price: $4.99 &lt;b&gt;only&lt;/b&gt; & no plastic.",
+                "mint.png",
+                "\n### Charcoal toothpaste\n\n> The same tube at $3.99.",
+                "\n## Who was asked\n",
+                "For each Concept, 60 Synthetic customers (people played by an AI) were picked",
+                "\n- age: 18-34 (25%), 35-54 (35%), 55+ (40%)\n",
+                "\n- gender: woman (50%), man (50%)\n",
+                "\n- income: low (33.3%), middle (33.3%), high (33.4%)\n",
+                "\n- region: Midwest (50%), South (50%)\n",
+            ],
+        ),
+        (
+            &html,
+            [
+                "<h2>What was tested</h2>",
+                ">Real mint leaves, 75 ml.\n",
+                "\nPrice: $4.99 &lt;b&gt;only&lt;/b&gt; &amp; no plastic.<",
+                "mint.png",
+                ">The same tube at $3.99.<",
+                "<h2>Who was asked</h2>",
+                "For each Concept, 60 Synthetic customers (people played by an AI) were picked",
+                "<li>age: 18-34 (25%), 35-54 (35%), 55+ (40%)</li>",
+                "<li>gender: woman (50%), man (50%)</li>",
+                "<li>income: low (33.3%), middle (33.3%), high (33.4%)</li>",
+                "<li>region: Midwest (50%), South (50%)</li>",
+            ],
+        ),
+    ] {
+        for fact in facts {
+            assert!(report.contains(fact), "missing `{fact}`: {report}");
+        }
+        // The report gets passed on: a folder can say whose computer it was.
+        assert!(!report.contains("my pictures"), "{report}");
+    }
+    // `run` and `report` find the image in different ways and must say the same.
+    ok(&f.report_cmd(&[]));
+    assert_eq!(f.md(), md);
+    assert_eq!(html_file(), html);
+}
+
 #[test]
 fn re_reporting_and_re_scoring_a_saved_run_ask_nobody() {
     let f = Fixture::new(&full_run_file());

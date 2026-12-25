@@ -2,14 +2,20 @@
 //! scripts, no fonts, no links and no network calls of any kind.
 
 use crate::report::{
-    Analysis, CREDITS, ConceptResult, LIMITS, LIMITS_FOOTER, Quote, SMALL_GROUP, ranking_summary,
-    verdict,
+    Analysis, CREDITS, ConceptResult, LIMITS, LIMITS_FOOTER, Quote, SMALL_GROUP, TESTED, asked,
+    ranking_summary, verdict,
 };
 use std::fmt::Write;
 
-const PALETTE: [&str; 6] = [
-    "#3b6ea8", "#d9822b", "#4a9d6f", "#a85a9b", "#c2453f", "#7a7a7a",
+/// One colour per Concept. The ranking can put any two next to each other, so every pair is far
+/// enough apart, for colour-blind readers too, and every colour stands out from the light and
+/// the dark page: `tests/report.rs` measures it.
+const PALETTE: [&str; 8] = [
+    "#2368d8", "#ce8406", "#20a29c", "#a03c8f", "#a77bec", "#ca2109", "#23723b", "#fd5688",
 ];
+/// Concepts after the palette's last share a grey: a colour used twice would say they are the
+/// same Concept.
+const NO_COLOR_LEFT: &str = "#7a7a7a";
 /// Chart width in SVG units; the SVG scales to its container.
 const W: f64 = 640.0;
 const LABEL_W: f64 = 190.0;
@@ -59,7 +65,7 @@ pub fn html(a: &Analysis) -> String {
     if ranked.is_empty() {
         let _ = writeln!(h, "<p>No Synthetic customer has answered yet.</p>");
     } else {
-        let _ = writeln!(h, "{}", ranking_chart(&ranked));
+        let _ = writeln!(h, "{}", ranking_chart(a));
         let _ = writeln!(
             h,
             "<table><thead><tr><th>Rank</th><th>Concept</th><th>Average Purchase intent</th><th>95% band</th><th>Customers</th><th>Against the others</th></tr></thead><tbody>"
@@ -90,6 +96,27 @@ pub fn html(a: &Analysis) -> String {
              95%). Two Concepts whose bands overlap are <strong>too close to call</strong>.</p>"
         );
     }
+
+    let _ = writeln!(h, "<h2>What was tested</h2>");
+    let _ = writeln!(h, "<p>{TESTED}</p>");
+    for (i, c) in a.concepts.iter().enumerate() {
+        let _ = writeln!(
+            h,
+            "<h3><i style=\"background:{}\"></i>{}</h3>",
+            color(i),
+            esc(&c.concept)
+        );
+        let _ = writeln!(h, "<blockquote>{}</blockquote>", esc(&c.text));
+        if let Some(image) = &c.image {
+            let _ = writeln!(h, "<p>Shown with an image: {}</p>", esc(image));
+        }
+    }
+    let _ = writeln!(h, "<h2>Who was asked</h2>");
+    let _ = writeln!(h, "<p>{}</p><ul>", asked(a));
+    for line in &a.customer_mix {
+        let _ = writeln!(h, "<li>{}</li>", esc(line));
+    }
+    let _ = writeln!(h, "</ul>");
 
     let _ = writeln!(h, "<h2>Purchase intent per Concept</h2>");
     let _ = writeln!(h, "{}", spread_chart(a));
@@ -186,16 +213,22 @@ const CSS: &str = "\
 :root{color-scheme:light dark;--fg:#1d1d1f;--bg:#fff;--muted:#6b6b70;--rule:#d9d9de;--note:#fff6e0}\
 @media (prefers-color-scheme:dark){:root{--fg:#ececf0;--bg:#16161a;--muted:#a0a0a8;--rule:#38383f;--note:#2e2814}}\
 body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif}\
-main{max-width:820px;margin:0 auto;padding:24px 16px 64px}\
+main{max-width:820px;margin:0 auto;padding:24px 16px 64px;overflow-wrap:break-word}\
 h1,h2,h3{line-height:1.2}h2{margin-top:2em;border-bottom:1px solid var(--rule);padding-bottom:.2em}\
 table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.92em}\
 th,td{border-bottom:1px solid var(--rule);padding:6px 8px;text-align:left}\
-blockquote{margin:.5em 0;padding:.2em 1em;border-left:3px solid var(--rule)}\
+blockquote{margin:.5em 0;padding:.2em 1em;border-left:3px solid var(--rule);white-space:pre-line}\
 .note{background:var(--note);padding:10px 14px;border-radius:6px}.muted{color:var(--muted)}\
 svg{width:100%;height:auto;display:block}svg text{fill:var(--fg);font:12px system-ui,sans-serif}\
 .axis{stroke:var(--rule)}.band{stroke:var(--fg);stroke-width:2}\
 .legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:.9em;margin:.4em 0}\
-.legend i{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:2px}";
+i{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:2px;\
+-webkit-print-color-adjust:exact;print-color-adjust:exact;forced-color-adjust:none}";
+
+/// A Concept's colour: by its place in the run file, never by its rank.
+fn color(concept: usize) -> &'static str {
+    PALETTE.get(concept).copied().unwrap_or(NO_COLOR_LEFT)
+}
 
 /// x position of a 1–5 rating inside the chart area.
 fn x_of(rating: f64) -> f64 {
@@ -214,25 +247,32 @@ fn axis(h: &mut String, top: f64, bottom: f64) {
     }
 }
 
-fn ranking_chart(ranked: &[&ConceptResult]) -> String {
+fn ranking_chart(a: &Analysis) -> String {
     let row = 34.0;
+    let ranked: Vec<usize> = a
+        .ranking
+        .iter()
+        .copied()
+        .filter(|&concept| a.concepts[concept].rank.is_some())
+        .collect();
     let height = ranked.len() as f64 * row + 30.0;
     let mut s = format!(
         "<svg viewBox=\"0 0 {W} {height}\" role=\"img\" aria-label=\"Average Purchase intent per Concept with 95% band\">"
     );
     axis(&mut s, 0.0, ranked.len() as f64 * row);
-    for (i, c) in ranked.iter().enumerate() {
+    for (i, &concept) in ranked.iter().enumerate() {
+        let c = &a.concepts[concept];
         let y = i as f64 * row;
-        let color = PALETTE[i % PALETTE.len()];
         let _ = write!(
             s,
             "<text x=\"0\" y=\"{:.1}\">{}</text>\
-             <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"18\" fill=\"{color}\"/>",
+             <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"18\" fill=\"{}\"/>",
             y + 21.0,
             esc(&clip(&c.concept, 28)),
             x_of(1.0),
             y + 8.0,
-            x_of(c.average) - x_of(1.0)
+            x_of(c.average) - x_of(1.0),
+            color(concept)
         );
         if let Some((lo, hi)) = c.band {
             let _ = write!(
@@ -320,7 +360,7 @@ fn breakdown_chart(a: &Analysis, b: &crate::report::Breakdown) -> String {
         .map(|(i, c)| {
             format!(
                 "<span><i style=\"background:{}\"></i>{}</span>",
-                PALETTE[i % PALETTE.len()],
+                color(i),
                 esc(&c.concept)
             )
         })
@@ -351,7 +391,7 @@ fn breakdown_chart(a: &Analysis, b: &crate::report::Breakdown) -> String {
                     y + 4.0 + ci as f64 * bar,
                     x_of(*avg) - x_of(1.0),
                     bar - 2.0,
-                    PALETTE[ci % PALETTE.len()],
+                    color(ci),
                     esc(&a.concepts[ci].concept)
                 );
             }
