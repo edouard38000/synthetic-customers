@@ -63,18 +63,24 @@ Check with `synthetic-customers --version`. If it is missing, install it:
 
 If the script prints that the folder is not on the PATH, call the binary by its
 full path for this session (`~/.local/bin/synthetic-customers`) and tell the
-user the line to add to their shell profile. If the script fails with
-`could not download ... (is there a published release latest?)` or says the
-platform has no prebuilt binary, and `cargo` is installed, build it instead:
-`cargo install --git https://github.com/edouard38000/synthetic-customers`
-(a few minutes). With neither, stop and tell the user what failed.
+user the line to add to their shell profile. The script may also update this
+skill in `~/.claude/skills`: if it says that it kept the copy that was there,
+tell the user where.
+
+If the script fails with `could not download ...`, the internet connection is
+the likely cause: check it and run the script again. If it says that there is
+no prebuilt binary for this computer, or that the download does not start on
+it, and `cargo` is installed, build it instead:
+`cargo install --locked --git https://github.com/edouard38000/synthetic-customers`
+(a few minutes). Otherwise stop and tell the user what failed.
 
 Then run `synthetic-customers setup` once. It checks that `claude` or `codex`
 is on the PATH and downloads the local Scorer's model (about 130 MB, once;
 later runs score offline). It ends with `Ready: runs with scorer = "local" now
 score offline.` If it warns that neither `claude` nor `codex` is on the
 PATH, stop: real customers can't be asked; the user needs Claude Code or Codex
-installed and logged in.
+installed and logged in. If it warns that surveys are billed to an API key, the
+plan in step 3 has to say so.
 
 ### 2. Understand the Concepts and the audience
 
@@ -152,7 +158,15 @@ Before you confirm: ...limits, see below...
 - 8 customers at a time by default (`concurrency`, 1–64). Lower protects the
   user's usage limit; higher is faster.
 - Every customer is one call on the user's own subscription and counts
-  against its usage limit.
+  against its usage limit. A call that fails because of the connection or a
+  busy server is made again, up to 3 times.
+- **If `setup` warned that surveys with `claude` are billed to an API key**
+  (with `codex`, when you are in Codex), every call costs the user money
+  instead of counting against their subscription. Say so in the plan: in place
+  of "(calls on your Claude plan)", write "(400 calls, and any that have to be
+  made again, billed to the API key in `ANTHROPIC_API_KEY`, not to your Claude
+  plan)". Offer to run without that variable if the user wants their plan to
+  pay; [reference/troubleshooting.md](reference/troubleshooting.md) says how.
 
 **Time estimate** (the tool only prints it once the run starts, so work it out
 here): rounds = ceil(customers per Concept × Concepts ÷ concurrency);
@@ -235,10 +249,15 @@ synthetic-customers run synthetic-customers/oat-bar.toml --html
 - The tool prints `Asking N of M Synthetic customers, 8 at a time: about …`
   and then progress lines `Answered 40/400 (10%), about 6 minutes left` on
   stderr. Relay progress to the user now and then.
+- A line that ends with `(trying again in N seconds)` is not the end of the
+  run: the connection dropped, an answer took too long or the server was busy,
+  and the tool asks that customer again by itself. Let it run.
 - A real run takes minutes. Run the command in the background, or with a
   timeout longer than your estimate, so your own tool call doesn't cut it
   off. If it does get cut off, nothing is lost: see `--resume` below.
-- Any warning the tool prints (`warning: …`) goes to the user.
+- Any warning the tool prints (`warning: …`) goes to the user. If it says that
+  the calls are billed to an API key and the plan did not say so, stop the run
+  and ask first: the user has not agreed to pay for each call.
 - **In Codex**, `setup` and `run` need the network (the model download, and
   every customer is its own `codex exec` call). If Codex's sandbox blocks
   the network, ask the user to approve running these commands outside the
@@ -250,11 +269,12 @@ synthetic-customers run synthetic-customers/oat-bar.toml --html
   writes a report; ignore that report (a resume works once the cause is
   fixed).
 
-**If the run stops early** (usage limit reached, network down), the tool exits
-with an error that starts `error: the run stopped with N of M Synthetic
-customers answered`. It still wrote `report.md`, marked **Short sample**, from the
-answers it has. Read that report back as usual, say clearly that it is a
-smaller sample, and offer to continue later with:
+**If the run stops early** (usage limit reached, network still down after four
+tries, Ctrl-C), the tool exits with an error that starts `error: the run
+stopped with N of M Synthetic customers answered`. It still wrote `report.md`,
+marked **Short sample**, from the answers it has. Read that report back as
+usual, say clearly that it is a smaller sample, and offer to continue later
+with:
 
 ```bash
 synthetic-customers run synthetic-customers/oat-bar.toml --resume --html
@@ -277,9 +297,10 @@ Other errors and what to do about them: [reference/troubleshooting.md](reference
 
 ### 6. Read the report back
 
-Read `report.md` (sections: Ranking, Purchase intent per Concept, Who wants
-it: age and income, Reasons and objections, in their own words, Limits, Run
-details, Credits) and tell the user, in plain words and in this order:
+Read `report.md` (sections: Ranking, What was tested, Who was asked, Purchase
+intent per Concept, Who wants it: age and income, Reasons and objections, in
+their own words, Limits, Run details, Credits) and tell the user, in plain
+words and in this order:
 
 1. **The ranking** (several Concepts): which Concept leads, by how much, and
    whether the tool marked any pair **too close to call**. If it did, say the
@@ -290,8 +311,8 @@ details, Credits) and tell the user, in plain words and in this order:
    means little.
 3. **Who wants it most** by age and by income, only where the report shows a
    difference. Groups marked `few customers` are hints, not findings; say so.
-   The report leaves gender and region out on purpose; don't fill them in
-   from `answers.jsonl` either.
+   Results by gender and region are not reported, on purpose; don't work them
+   out from `answers.jsonl` either.
 4. **The main reasons to buy and the main objections**, quoting the customers'
    own words from the report. These are often the most useful part: what to
    fix or say differently. If the report says no answer was clearly on one
@@ -302,9 +323,9 @@ details, Credits) and tell the user, in plain words and in this order:
 6. The run details in one line: model, Scorer, customers who answered, date.
 
 Then give the paths of `report.md` (and `report.html`, which has charts and
-can be shared). Offer next steps that fit: test a reworded or re-priced
-Concept against the winner, try another Customer mix, or take the best idea
-to real customers.
+can be shared; both show the full text of every Concept). Offer next steps that
+fit: test a reworded or re-priced Concept against the winner, try another
+Customer mix, or take the best idea to real customers.
 
 Don't add confidence the report doesn't have. Don't call it a market
 forecast, a validation or a guarantee.
