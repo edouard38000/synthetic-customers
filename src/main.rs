@@ -264,8 +264,9 @@ fn setup_command() -> Result<()> {
             println!(
                 "warning: surveys with `{}` are billed to the API key in the {variable} \
                  environment variable, not to your subscription: one call per Synthetic \
-                 customer, {DEFAULT_CUSTOMERS_PER_CONCEPT} per Concept unless the run file says \
-                 otherwise. To use your subscription, remove that variable.",
+                 customer ({DEFAULT_CUSTOMERS_PER_CONCEPT} per Concept unless the run file says \
+                 otherwise), and any that have to be made again. To use your subscription, \
+                 remove that variable.",
                 runner.name()
             );
         }
