@@ -1,5 +1,6 @@
 //! Property tests with Ephyra (#20): rules that sampling Synthetic customers, SSR scoring, the
-//! Spearman agreement and the data file must always keep, checked on generated inputs.
+//! Spearman agreement, the report and the data file must always keep, checked on generated
+//! inputs.
 //!
 //! The defaults below keep CI fast. A longer local run:
 //! `EPHYRA_TESTS=20000 EPHYRA_BUDGET_MS=600000 cargo test --test props`.
@@ -16,6 +17,8 @@ use std::path::Path;
 use ephyra::prelude::*;
 use synthetic_customers::customer_mix::{CustomerMix, Rng, quota_counts};
 use synthetic_customers::gold::{ranks, spearman};
+use synthetic_customers::report::{Analysis, analyse, markdown};
+use synthetic_customers::report_html::html;
 use synthetic_customers::run::{SavedAnswer, load_records, write_records};
 use synthetic_customers::ssr::{
     Distribution, average_distributions, expected_rating, similarities_to_distribution,
@@ -27,12 +30,15 @@ mod gold;
 mod mix;
 #[path = "props/records.rs"]
 mod records;
+#[path = "props/report.rs"]
+mod report;
 #[path = "props/ssr.rs"]
 mod ssr;
 
 use gold::Columns;
 use mix::{Mix, Quota, Shuffle};
 use records::Cut;
+use report::Typed;
 use ssr::{ManySets, OneSet};
 
 // ---------------------------------------------------------------- generators
@@ -77,6 +83,10 @@ fn saved_answers() -> BoxGen<Vec<SavedAnswer>> {
 
 fn cuts() -> BoxGen<Cut> {
     records::cut.with_shrink(records::shrink_cut).boxed()
+}
+
+fn typed_run_files() -> BoxGen<Typed> {
+    report::typed.boxed()
 }
 
 // ---------------------------------------------------------------- config
@@ -336,7 +346,55 @@ fn spearman_agrees_with_an_exact_oracle_on_ties(c: Columns) -> TestResult {
     )
 }
 
-// ---------------------------------------------------------------- 4. the data file
+// ---------------------------------------------------------------- 4. the report
+
+/// Whatever is typed in a run file, "What was tested" and "Who was asked" keep their shape in
+/// both reports: no heading and no tag of its own, and each Concept's text reads back as typed.
+#[ephyra::test(config = props(300), gen = typed_run_files())]
+fn typed_text_reads_back_as_typed_and_adds_nothing_to_a_report(t: Typed) -> TestResult {
+    let analysis = |t: &Typed| -> Analysis { analyse(&t.run_file(), "local", 1, None, &[]) };
+    let texts: Vec<String> = t
+        .concepts
+        .iter()
+        .map(|(_, text)| text.trim().replace("\r\n", "\n").replace('\r', "\n"))
+        .collect();
+    classify(texts.iter().any(|t| t.contains('\n')), "several lines");
+
+    // Nobody has answered, so nothing typed comes before the first of these headings.
+    let md = markdown(&analysis(&t));
+    let from = md.find("\n## What was tested\n").unwrap();
+    let to = md.rfind("\n## Purchase intent per Concept\n").unwrap();
+    let lines: Vec<&str> = md[from..to].split(['\n', '\r']).collect();
+    let headings = lines.iter().filter(|l| l.starts_with('#')).count();
+    if headings != texts.len() + 2 || md[from..to].contains('<') {
+        return TestResult::fail(format!("a heading or a tag of its own: {}", &md[from..to]));
+    }
+    let quoted: Vec<&str> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("> ")?.strip_suffix("  "))
+        .collect();
+    let read = quoted.join("\n").replace("&lt;", "<").replace("&gt;", ">");
+    if read != texts.join("\n") {
+        return TestResult::fail(format!("report.md reads {read:?}, typed {texts:?}"));
+    }
+
+    let page = html(&analysis(&t));
+    let plain = html(&analysis(&t.in_plain_words()));
+    if page.matches('<').count() != plain.matches('<').count() {
+        return TestResult::fail(format!("a tag of its own: {page}"));
+    }
+    let read = page
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&");
+    TestResult::check(
+        texts.iter().all(|text| read.contains(text)),
+        format!("report.html reads {read}, typed {texts:?}"),
+    )
+}
+
+// ---------------------------------------------------------------- 5. the data file
 
 fn data_file() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
