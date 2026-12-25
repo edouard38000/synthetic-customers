@@ -623,6 +623,12 @@ pub fn rebuild_report(
     })?;
     let run_file = RunFile::parse(&run_text)
         .with_context(|| format!("invalid {}", out_dir.join(RUN_FILE_COPY).display()))?;
+    // A re-score writes the data file. A plain report only reads it, so it is
+    // welcome during a survey.
+    let _lock = rescore
+        .is_some()
+        .then(|| lock(out_dir, "again"))
+        .transpose()?;
     let data_path = out_dir.join(DATA_FILE);
     let mut saved = load_records(&data_path)?;
     let state_path = out_dir.join(STATE_FILE);
