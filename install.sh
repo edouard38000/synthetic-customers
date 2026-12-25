@@ -86,6 +86,29 @@ detect_target() {
 	esac
 }
 
+# Puts the new skill into a folder that skills are read from. A different copy that is already
+# there may hold the person's own changes, so it is moved aside, never deleted.
+copy_skill() {
+	# copy_skill NEW_SKILL SKILLS_FOLDER
+	dest="$2/$BIN"
+	if [ -L "$dest" ]; then
+		say "$dest is a link to another folder, so it was left as it is."
+		return
+	fi
+	if diff -r "$1" "$dest" >/dev/null 2>&1; then
+		say "The skill in $dest is already up to date."
+		return
+	fi
+	if [ -e "$dest" ]; then
+		# Next to the skills folder and not in it, where it would be loaded as a second skill.
+		kept=$(mktemp -d "${2%/*}/$BIN-skill-kept-$(date +%Y-%m-%d)-XXXXXX")
+		mv "$dest" "$kept/"
+		say "The skill you had was different from this one. Your copy is kept in $kept/$BIN"
+	fi
+	mkdir -p "$2"
+	cp -R "$1" "$dest"
+}
+
 main() {
 	need uname
 	need tar
@@ -142,8 +165,7 @@ main() {
 	tar -xzf "$tmp/source.tar.gz" -C "$tmp"
 
 	mv -f "$install_dir/$BIN.tmp" "$install_dir/$BIN"
-	mkdir -p "$HOME/.claude/skills"
-	cp -R "$tmp/$BIN-$installed/skills/$BIN" "$HOME/.claude/skills/"
+	copy_skill "$tmp/$BIN-$installed/skills/$BIN" "$HOME/.claude/skills"
 
 	say ""
 	say "Installed $BIN to $install_dir/$BIN"

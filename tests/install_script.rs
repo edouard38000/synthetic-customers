@@ -325,3 +325,71 @@ fn a_skill_folder_that_is_a_link_is_left_alone() {
         "synthetic-customers 9.8.7\n"
     );
 }
+
+#[test]
+fn a_tool_that_cannot_start_is_explained_and_replaces_nothing() {
+    let old_glibc = "#!/bin/sh\necho \"$0: /lib/x86_64-linux-gnu/libc.so.6: version \\`GLIBC_2.34' \
+                     not found (required by $0)\" >&2\nexit 1\n";
+    // What the shell answers when the system has no glibc at all, as on Alpine.
+    let no_glibc = "#!/bin/sh\nexit 127\n";
+    let old_processor = "#!/bin/sh\necho 'Illegal instruction' >&2\nexit 132\n";
+
+    for (broken, about_glibc) in [(old_glibc, true), (no_glibc, true), (old_processor, false)] {
+        let computer = Computer::new();
+        computer.install_ok();
+        let before = computer.files_at_home();
+        computer.publish("9.9.0", broken);
+
+        let run = computer.install();
+
+        assert!(!run.status.success(), "{run:?}");
+        let error = String::from_utf8(run.stderr).unwrap();
+        assert!(error.contains("does not start"), "{error}");
+        assert!(error.contains("nothing was installed"), "{error}");
+        assert_eq!(error.contains("glibc 2.35"), about_glibc, "{error}");
+        assert!(
+            error.contains(
+                "cargo install --locked --git https://github.com/edouard38000/synthetic-customers"
+            ),
+            "{error}"
+        );
+        assert_eq!(computer.files_at_home(), before);
+        assert_eq!(
+            computer.installed_tool_says(),
+            "synthetic-customers 9.8.7\n"
+        );
+    }
+}
+
+#[test]
+fn a_download_that_is_missing_or_damaged_installs_nothing() {
+    let release = "releases/latest/download";
+    let tool = format!("{release}/synthetic-customers-{TARGET}.tar.gz");
+    let skill = "archive/refs/tags/v9.8.7.tar.gz";
+
+    for (file, damaged) in [
+        (tool.as_str(), false),
+        (tool.as_str(), true),
+        (skill, false),
+    ] {
+        let computer = Computer::new();
+        let file = computer
+            .path("github/edouard38000/synthetic-customers")
+            .join(file);
+        if damaged {
+            fs::write(&file, "not the archive the checksum is for").unwrap();
+        } else {
+            fs::remove_file(&file).unwrap();
+        }
+
+        let run = computer.install();
+
+        assert!(!run.status.success(), "{run:?}");
+        let error = String::from_utf8(run.stderr).unwrap();
+        assert!(
+            error.to_lowercase().contains("nothing was installed"),
+            "{error}"
+        );
+        assert_eq!(computer.files_at_home(), Vec::<String>::new());
+    }
+}
