@@ -377,7 +377,6 @@ fn write_and_cut(c: &Cut, path: &Path, between_characters: bool) -> Vec<SavedAns
 /// A last line cut short anywhere, even inside a character's bytes (an interrupted append of
 /// an answer with an accent or an emoji), is skipped and every earlier answer loads.
 #[ephyra::test(config = props(300), gen = cuts())]
-#[ignore = "bug #21"]
 fn a_last_line_cut_at_any_byte_is_ignored(c: Cut) -> TestResult {
     let (_dir, path) = data_file();
     let kept = write_and_cut(&c, &path, false);
@@ -395,5 +394,25 @@ fn a_last_line_cut_between_characters_is_ignored(c: Cut) -> TestResult {
     match load_records(&path) {
         Ok(loaded) => TestResult::check(loaded == kept, format!("loaded {loaded:?}")),
         Err(e) => TestResult::fail(format!("{e:#}")),
+    }
+}
+
+/// Only an unfinished last line may be skipped: a byte that is never valid text, put anywhere
+/// in a line that ends with a newline (the last one too), is an error that names the line.
+#[ephyra::test(config = props(300), gen = cuts())]
+fn invalid_text_in_a_finished_line_is_an_error(c: Cut) -> TestResult {
+    let (_dir, path) = data_file();
+    write_records(&path, &c.records).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = ((c.at * bytes.len() as f64) as usize).min(bytes.len() - 1);
+    let line = 1 + bytes[..at].iter().filter(|&&b| b == b'\n').count();
+    bytes.insert(at, 0xff);
+    std::fs::write(&path, bytes).unwrap();
+    match load_records(&path) {
+        Ok(loaded) => TestResult::fail(format!("loaded {loaded:?}")),
+        Err(e) => TestResult::check(
+            format!("{e:#}").contains(&format!("line {line} of")),
+            format!("line {line}: {e:#}"),
+        ),
     }
 }
