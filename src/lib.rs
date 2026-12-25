@@ -7,6 +7,7 @@ pub mod customer_mix;
 pub mod embedder;
 pub mod gold;
 pub mod hosted_scorer;
+pub mod interrupt;
 pub mod local_scorer;
 pub mod report;
 pub mod report_html;

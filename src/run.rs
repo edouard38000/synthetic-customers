@@ -4,19 +4,20 @@
 use crate::anchors::AnchorSet;
 use crate::customer_mix::{Rng, SyntheticCustomer};
 use crate::embedder::Embedder;
-use crate::respondent::Respondent;
-use crate::run_file::RunFile;
+use crate::interrupt;
+use crate::respondent::{Respondent, TryAgain};
+use crate::run_file::{Concept, RunFile};
 use crate::ssr::{self, Distribution, SsrScorer};
 use crate::{report, report_html};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::time::Instant;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 pub const REPORT_FILE: &str = "report.md";
 pub const HTML_FILE: &str = "report.html";
@@ -25,6 +26,10 @@ pub const RUN_FILE_COPY: &str = "run.toml";
 /// What a resumed run needs besides the run file: the seed that picked the
 /// Synthetic customers, so a resume asks exactly the same ones.
 pub const STATE_FILE: &str = "run-state.json";
+/// Locked for as long as a survey or a re-score writes to the results folder.
+/// The system lets go of it when the program ends, however it ends, so the
+/// empty file can stay.
+const LOCK_FILE: &str = ".lock";
 
 /// A scored answer: one Synthetic customer's answer and its score.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +101,14 @@ fn scored(saved: &[SavedAnswer]) -> Vec<AnswerRecord> {
 /// one request per this many answers.
 const SCORE_BATCH: usize = 32;
 
+/// How many times a customer is asked when the call fails in a way another try
+/// can fix.
+const TRIES: u32 = 4;
+
+/// The pause before a customer is asked again; the next ones are three times
+/// longer each (5, 15 and 45 seconds).
+pub const RETRY_PAUSE: Duration = Duration::from_secs(5);
+
 /// Score the answers at `pending` (indexes into `saved`) in one call.
 fn score_pending(
     scorer: &SsrScorer<'_>,
@@ -142,15 +155,41 @@ pub struct RunSetup<'a> {
     pub resume: bool,
     /// Also write the self-contained HTML report.
     pub html: bool,
+    /// The first pause before a failed call is tried again: [`RETRY_PAUSE`].
+    pub retry_pause: Duration,
+}
+
+/// Keep every other survey out of the results folder until the returned file is
+/// dropped. Each one writes the whole data file from its own copy, so of two
+/// side by side the last to write would throw the other's answers away.
+fn lock(out_dir: &Path, then: &str) -> Result<std::fs::File> {
+    let path = out_dir.join(LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    // Any other error means that this file system has no locks: go on without.
+    if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+        bail!(
+            "another survey is still writing to {}. Wait for it to end, or stop it with \
+             Ctrl-C, then run the same command {then}.",
+            out_dir.display()
+        );
+    }
+    Ok(file)
 }
 
 /// Ask every Synthetic customer not yet answered, `concurrency` at a time,
 /// appending each answer to the data file as it arrives (before scoring
-/// it), score the answers in batches, then write the report. If a customer's
-/// call or the Scorer fails (a usage limit, a network error, a bad key), the
-/// run stops asking, keeps every answer received, writes the report from the
-/// scored ones (marked as a short sample), and the error says how to resume.
-/// A resume first scores the saved answers that were not scored yet.
+/// it), score the answers in batches, then write the report. A call that fails
+/// in a way another try can fix is made again after a pause. If a customer's
+/// call or the Scorer still fails (a usage limit, a bad key, a network that
+/// stays down), the run stops asking, keeps every answer received, writes the
+/// report from the scored ones (marked as a short sample), and the error says
+/// how to resume. A resume first scores the saved answers that were not scored
+/// yet.
 pub fn run(
     run_file: &RunFile,
     run_file_text: &str,
@@ -159,6 +198,7 @@ pub fn run(
 ) -> Result<RunOutput> {
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("cannot create output folder {}", out_dir.display()))?;
+    let _lock = lock(out_dir, "with --resume")?;
     let data_path = out_dir.join(DATA_FILE);
     let state_path = out_dir.join(STATE_FILE);
     let has_answers = std::fs::metadata(&data_path).is_ok_and(|m| m.len() > 0);
@@ -372,33 +412,45 @@ pub fn run(
     let started = Instant::now();
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    let asking = Arc::new(interrupt::asking());
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<Result<SavedAnswer>>();
         for _ in 0..workers {
             let tx = tx.clone();
+            let asking = Arc::clone(&asking);
             let (jobs, next, stop, customers, append) = (&jobs, &next, &stop, &customers, &append);
             scope.spawn(move || {
+                let _asking = asking;
                 while !stop.load(Ordering::SeqCst) {
                     let j = next.fetch_add(1, Ordering::SeqCst);
                     let Some(&(ci, i)) = jobs.get(j) else { break };
                     let concept = &run_file.concepts[ci];
-                    let saved = setup
-                        .respondent
-                        .answer(concept, i, &customers[ci][i])
-                        .with_context(|| {
-                            format!("customer {} of Concept `{}`", i + 1, concept.name)
-                        })
-                        .and_then(|answer| {
-                            let line = SavedAnswer {
-                                concept: concept.name.clone(),
-                                customer: i + 1,
-                                attributes: customers[ci][i].attributes.clone(),
-                                answer,
-                                score: None,
-                            };
-                            append(&[&line])?;
-                            Ok(line)
-                        });
+                    let customer = &customers[ci][i];
+                    let Some(answer) = ask(
+                        setup.respondent,
+                        setup.retry_pause,
+                        concept,
+                        i,
+                        customer,
+                        stop,
+                    ) else {
+                        break;
+                    };
+                    let saved = answer.and_then(|answer| {
+                        let line = SavedAnswer {
+                            concept: concept.name.clone(),
+                            customer: i + 1,
+                            attributes: customer.attributes.clone(),
+                            answer,
+                            score: None,
+                        };
+                        append(&[&line])?;
+                        Ok(line)
+                    });
+                    if saved.is_err() {
+                        // Before this worker takes another customer.
+                        stop.store(true, Ordering::SeqCst);
+                    }
                     if tx.send(saved).is_err() {
                         break;
                     }
@@ -406,6 +458,7 @@ pub fn run(
             });
         }
         drop(tx);
+        drop(asking);
 
         let mut pending: Vec<usize> = Vec::new();
         let score_batch = |saved: &mut Vec<SavedAnswer>, pending: &mut Vec<usize>| -> Result<()> {
@@ -498,6 +551,46 @@ pub fn run(
     })
 }
 
+/// Ask one Synthetic customer, up to [`TRIES`] times when the call fails in a
+/// way another try can fix. `None` when another customer's error stops the run
+/// before they answer.
+fn ask(
+    respondent: &dyn Respondent,
+    first_pause: Duration,
+    concept: &Concept,
+    index: usize,
+    customer: &SyntheticCustomer,
+    stop: &AtomicBool,
+) -> Option<Result<String>> {
+    let who = format!("customer {} of Concept `{}`", index + 1, concept.name);
+    let mut pause = first_pause;
+    let mut tries = 1;
+    loop {
+        if interrupt::pressed() {
+            return Some(Err(anyhow!("you pressed Ctrl-C")));
+        }
+        let e = match respondent.answer(concept, index, customer) {
+            // The call did not fail: it was stopped.
+            Err(_) if interrupt::pressed() => continue,
+            Err(e) if e.is::<TryAgain>() => e,
+            answer => return Some(answer.context(who)),
+        };
+        if tries == TRIES {
+            return Some(Err(e.context(format!("{who}: gave up after {TRIES} tries"))));
+        }
+        eprintln!("{who}: {e:#} (trying again in {} seconds)", pause.as_secs());
+        let until = Instant::now() + pause;
+        while Instant::now() < until && !stop.load(Ordering::SeqCst) && !interrupt::pressed() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        pause *= 3;
+        tries += 1;
+    }
+}
+
 /// Write `report.md`, and `report.html` when asked (an old one is removed so
 /// it never sits next to a newer report.md).
 fn write_reports(
@@ -539,6 +632,12 @@ pub fn rebuild_report(
     })?;
     let run_file = RunFile::parse(&run_text)
         .with_context(|| format!("invalid {}", out_dir.join(RUN_FILE_COPY).display()))?;
+    // A re-score writes the data file. A plain report only reads it, so it is
+    // welcome during a survey.
+    let _lock = rescore
+        .is_some()
+        .then(|| lock(out_dir, "again"))
+        .transpose()?;
     let data_path = out_dir.join(DATA_FILE);
     let mut saved = load_records(&data_path)?;
     let state_path = out_dir.join(STATE_FILE);
@@ -605,21 +704,25 @@ fn civil_date(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Read the data file, skipping a last line cut short by an interruption.
+/// Read the data file, skipping a last line cut short by an interruption. It
+/// is read as bytes, because the cut can fall inside a character (an accent,
+/// an emoji), which leaves a file that is not valid text.
 /// A customer saved twice (unscored, then scored) keeps one line, the scored
 /// one; two different answers for one customer are an error.
 #[doc(hidden)]
 pub fn load_records(path: &Path) -> Result<Vec<SavedAnswer>> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let lines: Vec<&[u8]> = bytes
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.trim_ascii().is_empty())
+        .collect();
     let mut records: Vec<SavedAnswer> = Vec::new();
     let mut seen: std::collections::HashMap<(String, usize), usize> =
         std::collections::HashMap::new();
     for (n, line) in lines.iter().enumerate() {
-        let r: SavedAnswer = match serde_json::from_str(line) {
+        let r: SavedAnswer = match serde_json::from_slice(line) {
             Ok(r) => r,
-            Err(_) if n + 1 == lines.len() && !text.ends_with('\n') => continue,
+            Err(_) if n + 1 == lines.len() && !bytes.ends_with(b"\n") => continue,
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!(
@@ -712,7 +815,80 @@ fn human_duration(seconds: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_date, load_records};
+    use super::*;
+    use crate::anchors::anchor_sets;
+    use crate::embedder::FakeEmbedder;
+
+    /// Answers customer `i` with what the function gives for `i`.
+    struct Scripted<F: Fn(usize) -> Result<String> + Send + Sync>(F);
+
+    impl<F: Fn(usize) -> Result<String> + Send + Sync> Respondent for Scripted<F> {
+        fn answer(&self, _: &Concept, index: usize, _: &SyntheticCustomer) -> Result<String> {
+            (self.0)(index)
+        }
+    }
+
+    /// The error of a run with these customers, all asked at the same time.
+    fn failed_run(customers: usize, respondent: &dyn Respondent, retry_pause: Duration) -> String {
+        let text = format!(
+            "scorer = \"fake\"\ncustomers_per_concept = {customers}\nconcurrency = {customers}\n\
+             [[concepts]]\nname = \"Mint\"\ntext = \"A mint toothpaste.\"\n\
+             [customer_mix.gender]\n\"woman\" = 1.0\n"
+        );
+        let anchor_sets = anchor_sets();
+        let setup = RunSetup {
+            respondent,
+            embedder: &FakeEmbedder::new(&anchor_sets),
+            anchor_sets,
+            epsilon: ssr::DEFAULT_EPSILON,
+            seed: 1,
+            resume: false,
+            html: false,
+            retry_pause,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let run_file = RunFile::parse(&text).unwrap();
+        match run(&run_file, &text, setup, dir.path()) {
+            Ok(_) => panic!("the run should fail"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn a_call_that_keeps_failing_is_given_up_after_four_tries() {
+        let calls = AtomicUsize::new(0);
+        let respondent = Scripted(|_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(TryAgain("Request timed out".into()).into())
+        });
+        let e = failed_run(1, &respondent, Duration::ZERO);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(
+            e.contains("gave up after 4 tries: Request timed out"),
+            "{e}"
+        );
+        assert!(e.contains("--resume"), "{e}");
+    }
+
+    #[test]
+    fn a_usage_limit_ends_the_pause_of_another_customer_without_a_new_call() {
+        let calls = AtomicUsize::new(0);
+        let both_asked = std::sync::Barrier::new(2);
+        let respondent = Scripted(|index| {
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                both_asked.wait();
+            }
+            if index == 0 {
+                return Err(TryAgain("Request timed out".into()).into());
+            }
+            bail!("usage limit reached")
+        });
+        let started = Instant::now();
+        let e = failed_run(2, &respondent, Duration::from_secs(20));
+        assert!(started.elapsed() < Duration::from_secs(10), "{e}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(e.contains("usage limit reached"), "{e}");
+    }
 
     #[test]
     fn a_customer_saved_unscored_then_scored_loads_once_scored() {

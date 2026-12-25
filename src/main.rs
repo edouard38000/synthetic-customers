@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use synthetic_customers::anchors::{AnchorSet, anchor_sets};
 use synthetic_customers::embedder::{Embedder, FakeEmbedder};
 use synthetic_customers::hosted_scorer::{HostedEmbedder, Provider};
+use synthetic_customers::interrupt;
 use synthetic_customers::local_scorer::{self, DEFAULT_MODEL, LocalEmbedder};
 use synthetic_customers::respondent::{CliRespondent, FakeRespondent, Respondent};
 use synthetic_customers::run::{self, RunSetup};
@@ -90,6 +91,9 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
+            if interrupt::pressed() {
+                interrupt::end_program();
+            }
             ExitCode::FAILURE
         }
     }
@@ -195,6 +199,7 @@ fn run_command(
         path.with_file_name(format!("{stem}-results"))
     });
 
+    interrupt::listen().context("cannot listen for Ctrl-C")?;
     let output = run::run(
         &run_file,
         &text,
@@ -206,6 +211,7 @@ fn run_command(
             seed,
             resume,
             html,
+            retry_pause: run::RETRY_PAUSE,
         },
         &out_dir,
     )?;
