@@ -5,6 +5,7 @@
 //! from the environment; this tool never reads, passes or logs a key or token.
 
 use crate::customer_mix::SyntheticCustomer;
+use crate::interrupt;
 use crate::run_file::{Concept, Model};
 use anyhow::{Context, Result, bail};
 use indexmap::IndexMap;
@@ -214,7 +215,11 @@ impl Respondent for CliRespondent {
         ));
         std::fs::create_dir(&work).with_context(|| format!("cannot create {}", work.display()))?;
         let answer = self.ask(concept, customer, &work);
-        let _ = std::fs::remove_dir_all(&work);
+        // A call that was just stopped can hold on to its folder for a moment.
+        let ended = Instant::now();
+        while std::fs::remove_dir_all(&work).is_err() && ended.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         answer.with_context(|| format!("{} failed", self.program()))
     }
 
@@ -229,11 +234,18 @@ impl Respondent for CliRespondent {
 }
 
 /// Run `cmd` with `input` on stdin; return stdout, or fail with the end of what
-/// it said when it exits non-zero or takes longer than `timeout`.
+/// it said when it exits non-zero. A call that takes longer than `timeout` is
+/// stopped, and so is one that is running when Ctrl-C is pressed.
 fn run_with_timeout(mut cmd: Command, input: &str, timeout: Duration) -> Result<String> {
-    // Its own process group, so a timeout also stops anything it started.
+    // Its own process group, so that stopping it also stops anything it started,
+    // and so that Ctrl-C reaches this program only, which then stops the call.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        &mut cmd,
+        0x0000_0200, // CREATE_NEW_PROCESS_GROUP
+    );
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -266,6 +278,10 @@ fn run_with_timeout(mut cmd: Command, input: &str, timeout: Duration) -> Result<
             kill_group(&mut child);
             let late = format!("no answer after {} seconds", timeout.as_secs());
             return Err(TryAgain(late).into());
+        }
+        if interrupt::pressed() {
+            kill_group(&mut child);
+            bail!("stopped by Ctrl-C");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -357,13 +373,30 @@ fn another_try_can_fix(said: &str) -> bool {
     !has(&STOP) && has(&TRY_AGAIN)
 }
 
+/// Stop a call and everything it started. On Unix it is asked first and forced
+/// after two seconds: Claude Code can hold a lock on the login it shares with
+/// the user's other sessions, and a forced stop can leave that lock behind.
 fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    let _ = Command::new("kill")
-        .arg("-KILL")
-        .arg(format!("-{}", child.id()))
-        .stderr(Stdio::null())
-        .status();
+    let run = |program: &str, args: &[&str]| {
+        let _ = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    };
+    let id = child.id();
+    if cfg!(windows) {
+        run("taskkill", &["/PID", &id.to_string(), "/T", "/F"]);
+    } else {
+        let group = format!("-{id}");
+        run("kill", &["-TERM", &group]);
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_secs(2) && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        run("kill", &["-KILL", &group]);
+    }
     let _ = child.kill();
     let _ = child.wait();
 }

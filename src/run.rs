@@ -4,18 +4,19 @@
 use crate::anchors::AnchorSet;
 use crate::customer_mix::{Rng, SyntheticCustomer};
 use crate::embedder::Embedder;
+use crate::interrupt;
 use crate::respondent::{Respondent, TryAgain};
 use crate::run_file::{Concept, RunFile};
 use crate::ssr::{self, Distribution, SsrScorer};
 use crate::{report, report_html};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 pub const REPORT_FILE: &str = "report.md";
@@ -375,12 +376,15 @@ pub fn run(
     let started = Instant::now();
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
+    let asking = Arc::new(interrupt::asking());
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<Result<SavedAnswer>>();
         for _ in 0..workers {
             let tx = tx.clone();
+            let asking = Arc::clone(&asking);
             let (jobs, next, stop, customers, append) = (&jobs, &next, &stop, &customers, &append);
             scope.spawn(move || {
+                let _asking = asking;
                 while !stop.load(Ordering::SeqCst) {
                     let j = next.fetch_add(1, Ordering::SeqCst);
                     let Some(&(ci, i)) = jobs.get(j) else { break };
@@ -418,6 +422,7 @@ pub fn run(
             });
         }
         drop(tx);
+        drop(asking);
 
         let mut pending: Vec<usize> = Vec::new();
         let score_batch = |saved: &mut Vec<SavedAnswer>, pending: &mut Vec<usize>| -> Result<()> {
@@ -511,7 +516,8 @@ pub fn run(
 }
 
 /// Ask one Synthetic customer, up to [`TRIES`] times when the call fails in a
-/// way another try can fix. `None` when the run stops before they answer.
+/// way another try can fix. `None` when another customer's error stops the run
+/// before they answer.
 fn ask(
     respondent: &dyn Respondent,
     first_pause: Duration,
@@ -524,7 +530,12 @@ fn ask(
     let mut pause = first_pause;
     let mut tries = 1;
     loop {
+        if interrupt::pressed() {
+            return Some(Err(anyhow!("you pressed Ctrl-C")));
+        }
         let e = match respondent.answer(concept, index, customer) {
+            // The call did not fail: it was stopped.
+            Err(_) if interrupt::pressed() => continue,
             Err(e) if e.is::<TryAgain>() => e,
             answer => return Some(answer.context(who)),
         };
@@ -533,7 +544,7 @@ fn ask(
         }
         eprintln!("{who}: {e:#} (trying again in {} seconds)", pause.as_secs());
         let until = Instant::now() + pause;
-        while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+        while Instant::now() < until && !stop.load(Ordering::SeqCst) && !interrupt::pressed() {
             std::thread::sleep(Duration::from_millis(50));
         }
         if stop.load(Ordering::SeqCst) {
