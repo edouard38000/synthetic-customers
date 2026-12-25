@@ -204,6 +204,7 @@ fn run_command(
             seed,
             resume,
             html,
+            retry_pause: run::RETRY_PAUSE,
         },
         &out_dir,
     )?;

@@ -4,8 +4,8 @@
 use crate::anchors::AnchorSet;
 use crate::customer_mix::{Rng, SyntheticCustomer};
 use crate::embedder::Embedder;
-use crate::respondent::Respondent;
-use crate::run_file::RunFile;
+use crate::respondent::{Respondent, TryAgain};
+use crate::run_file::{Concept, RunFile};
 use crate::ssr::{self, Distribution, SsrScorer};
 use crate::{report, report_html};
 use anyhow::{Context, Result, bail};
@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const REPORT_FILE: &str = "report.md";
 pub const HTML_FILE: &str = "report.html";
@@ -96,6 +96,14 @@ fn scored(saved: &[SavedAnswer]) -> Vec<AnswerRecord> {
 /// one request per this many answers.
 const SCORE_BATCH: usize = 32;
 
+/// How many times a customer is asked when the call fails in a way another try
+/// can fix.
+const TRIES: u32 = 4;
+
+/// The pause before a customer is asked again; the next ones are three times
+/// longer each (5, 15 and 45 seconds).
+pub const RETRY_PAUSE: Duration = Duration::from_secs(5);
+
 /// Score the answers at `pending` (indexes into `saved`) in one call.
 fn score_pending(
     scorer: &SsrScorer<'_>,
@@ -142,15 +150,19 @@ pub struct RunSetup<'a> {
     pub resume: bool,
     /// Also write the self-contained HTML report.
     pub html: bool,
+    /// The first pause before a failed call is tried again: [`RETRY_PAUSE`].
+    pub retry_pause: Duration,
 }
 
 /// Ask every Synthetic customer not yet answered, `concurrency` at a time,
 /// appending each answer to the data file as it arrives (before scoring
-/// it), score the answers in batches, then write the report. If a customer's
-/// call or the Scorer fails (a usage limit, a network error, a bad key), the
-/// run stops asking, keeps every answer received, writes the report from the
-/// scored ones (marked as a short sample), and the error says how to resume.
-/// A resume first scores the saved answers that were not scored yet.
+/// it), score the answers in batches, then write the report. A call that fails
+/// in a way another try can fix is made again after a pause. If a customer's
+/// call or the Scorer still fails (a usage limit, a bad key, a network that
+/// stays down), the run stops asking, keeps every answer received, writes the
+/// report from the scored ones (marked as a short sample), and the error says
+/// how to resume. A resume first scores the saved answers that were not scored
+/// yet.
 pub fn run(
     run_file: &RunFile,
     run_file_text: &str,
@@ -373,23 +385,32 @@ pub fn run(
                     let j = next.fetch_add(1, Ordering::SeqCst);
                     let Some(&(ci, i)) = jobs.get(j) else { break };
                     let concept = &run_file.concepts[ci];
-                    let saved = setup
-                        .respondent
-                        .answer(concept, i, &customers[ci][i])
-                        .with_context(|| {
-                            format!("customer {} of Concept `{}`", i + 1, concept.name)
-                        })
-                        .and_then(|answer| {
-                            let line = SavedAnswer {
-                                concept: concept.name.clone(),
-                                customer: i + 1,
-                                attributes: customers[ci][i].attributes.clone(),
-                                answer,
-                                score: None,
-                            };
-                            append(&[&line])?;
-                            Ok(line)
-                        });
+                    let customer = &customers[ci][i];
+                    let Some(answer) = ask(
+                        setup.respondent,
+                        setup.retry_pause,
+                        concept,
+                        i,
+                        customer,
+                        stop,
+                    ) else {
+                        break;
+                    };
+                    let saved = answer.and_then(|answer| {
+                        let line = SavedAnswer {
+                            concept: concept.name.clone(),
+                            customer: i + 1,
+                            attributes: customer.attributes.clone(),
+                            answer,
+                            score: None,
+                        };
+                        append(&[&line])?;
+                        Ok(line)
+                    });
+                    if saved.is_err() {
+                        // Before this worker takes another customer.
+                        stop.store(true, Ordering::SeqCst);
+                    }
                     if tx.send(saved).is_err() {
                         break;
                     }
@@ -487,6 +508,40 @@ pub fn run(
         data: data_path,
         html: html_path,
     })
+}
+
+/// Ask one Synthetic customer, up to [`TRIES`] times when the call fails in a
+/// way another try can fix. `None` when the run stops before they answer.
+fn ask(
+    respondent: &dyn Respondent,
+    first_pause: Duration,
+    concept: &Concept,
+    index: usize,
+    customer: &SyntheticCustomer,
+    stop: &AtomicBool,
+) -> Option<Result<String>> {
+    let who = format!("customer {} of Concept `{}`", index + 1, concept.name);
+    let mut pause = first_pause;
+    let mut tries = 1;
+    loop {
+        let e = match respondent.answer(concept, index, customer) {
+            Err(e) if e.is::<TryAgain>() => e,
+            answer => return Some(answer.context(who)),
+        };
+        if tries == TRIES {
+            return Some(Err(e.context(format!("{who}: gave up after {TRIES} tries"))));
+        }
+        eprintln!("{who}: {e:#} (trying again in {} seconds)", pause.as_secs());
+        let until = Instant::now() + pause;
+        while Instant::now() < until && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        pause *= 3;
+        tries += 1;
+    }
 }
 
 /// Write `report.md`, and `report.html` when asked (an old one is removed so
@@ -707,7 +762,80 @@ fn human_duration(seconds: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_date, load_records};
+    use super::*;
+    use crate::anchors::anchor_sets;
+    use crate::embedder::FakeEmbedder;
+
+    /// Answers customer `i` with what the function gives for `i`.
+    struct Scripted<F: Fn(usize) -> Result<String> + Send + Sync>(F);
+
+    impl<F: Fn(usize) -> Result<String> + Send + Sync> Respondent for Scripted<F> {
+        fn answer(&self, _: &Concept, index: usize, _: &SyntheticCustomer) -> Result<String> {
+            (self.0)(index)
+        }
+    }
+
+    /// The error of a run with these customers, all asked at the same time.
+    fn failed_run(customers: usize, respondent: &dyn Respondent, retry_pause: Duration) -> String {
+        let text = format!(
+            "scorer = \"fake\"\ncustomers_per_concept = {customers}\nconcurrency = {customers}\n\
+             [[concepts]]\nname = \"Mint\"\ntext = \"A mint toothpaste.\"\n\
+             [customer_mix.gender]\n\"woman\" = 1.0\n"
+        );
+        let anchor_sets = anchor_sets();
+        let setup = RunSetup {
+            respondent,
+            embedder: &FakeEmbedder::new(&anchor_sets),
+            anchor_sets,
+            epsilon: ssr::DEFAULT_EPSILON,
+            seed: 1,
+            resume: false,
+            html: false,
+            retry_pause,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let run_file = RunFile::parse(&text).unwrap();
+        match run(&run_file, &text, setup, dir.path()) {
+            Ok(_) => panic!("the run should fail"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn a_call_that_keeps_failing_is_given_up_after_four_tries() {
+        let calls = AtomicUsize::new(0);
+        let respondent = Scripted(|_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(TryAgain("Request timed out".into()).into())
+        });
+        let e = failed_run(1, &respondent, Duration::ZERO);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(
+            e.contains("gave up after 4 tries: Request timed out"),
+            "{e}"
+        );
+        assert!(e.contains("--resume"), "{e}");
+    }
+
+    #[test]
+    fn a_usage_limit_ends_the_pause_of_another_customer_without_a_new_call() {
+        let calls = AtomicUsize::new(0);
+        let both_asked = std::sync::Barrier::new(2);
+        let respondent = Scripted(|index| {
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                both_asked.wait();
+            }
+            if index == 0 {
+                return Err(TryAgain("Request timed out".into()).into());
+            }
+            bail!("usage limit reached")
+        });
+        let started = Instant::now();
+        let e = failed_run(2, &respondent, Duration::from_secs(20));
+        assert!(started.elapsed() < Duration::from_secs(10), "{e}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(e.contains("usage limit reached"), "{e}");
+    }
 
     #[test]
     fn a_customer_saved_unscored_then_scored_loads_once_scored() {

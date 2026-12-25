@@ -16,9 +16,24 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// A failed call that another try can fix: the connection dropped, the answer
+/// took too long or the server was overloaded. A run asks that customer again;
+/// any other error (a usage limit, a login problem) stops it at once.
+#[derive(Debug)]
+pub struct TryAgain(pub String);
+
+impl std::fmt::Display for TryAgain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TryAgain {}
+
 /// Plays one Synthetic customer and returns their answer in their own words.
 pub trait Respondent: Send + Sync {
-    /// `index` is the customer's position within the Concept (0-based).
+    /// `index` is the customer's position within the Concept (0-based). An
+    /// error that holds a [`TryAgain`] is worth another try.
     fn answer(
         &self,
         concept: &Concept,
@@ -213,8 +228,8 @@ impl Respondent for CliRespondent {
     }
 }
 
-/// Run `cmd` with `input` on stdin; return stdout, or fail with the end of
-/// stderr when it exits non-zero or takes longer than `timeout`.
+/// Run `cmd` with `input` on stdin; return stdout, or fail with the end of what
+/// it said when it exits non-zero or takes longer than `timeout`.
 fn run_with_timeout(mut cmd: Command, input: &str, timeout: Duration) -> Result<String> {
     // Its own process group, so a timeout also stops anything it started.
     #[cfg(unix)]
@@ -226,8 +241,8 @@ fn run_with_timeout(mut cmd: Command, input: &str, timeout: Duration) -> Result<
         .spawn()
         .context("cannot start it: is it installed and on the PATH?")?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let input = input.to_string();
-    std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let text = input.to_string();
+    std::thread::spawn(move || stdin.write_all(text.as_bytes()));
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
     let (out_tx, out_rx) = std::sync::mpsc::channel();
@@ -249,7 +264,8 @@ fn run_with_timeout(mut cmd: Command, input: &str, timeout: Duration) -> Result<
         }
         if started.elapsed() > timeout {
             kill_group(&mut child);
-            bail!("no answer after {} seconds", timeout.as_secs());
+            let late = format!("no answer after {} seconds", timeout.as_secs());
+            return Err(TryAgain(late).into());
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -264,14 +280,81 @@ fn run_with_timeout(mut cmd: Command, input: &str, timeout: Duration) -> Result<
     };
     let err = err_rx.recv_timeout(grace).unwrap_or_default();
     if !status.success() {
-        let tail: String = {
-            let text = if err.trim().is_empty() { &out } else { &err };
-            let chars: Vec<char> = text.trim().chars().collect();
-            chars[chars.len().saturating_sub(500)..].iter().collect()
-        };
-        bail!("exited with {status}: {tail}");
+        // Claude Code prints most of its errors on stdout, sometimes after a
+        // warning on stderr, so both count. Codex repeats the prompt on stderr:
+        // it is left out, or the Concept's words could pass for the error's.
+        let said = format!("{} {out}", err.replace(input.trim(), " "));
+        let words: Vec<&str> = said.split_whitespace().collect();
+        let chars: Vec<char> = words.join(" ").chars().collect();
+        let tail: String = chars[chars.len().saturating_sub(500)..].iter().collect();
+        let failure = format!("exited with {status}: {tail}");
+        if another_try_can_fix(&tail) {
+            return Err(TryAgain(failure).into());
+        }
+        bail!(failure);
     }
     Ok(out)
+}
+
+/// Whether a failed call is worth another try, from what the program said.
+/// Anything not listed stops the run: better to stop once too often than to
+/// spend time and calls on something that cannot work. The wording is that of
+/// Claude Code's error reference (code.claude.com/docs/en/errors) and of
+/// Codex's source (codex-rs/protocol/src/error.rs).
+fn another_try_can_fix(said: &str) -> bool {
+    /// A limit, a login or a setup problem, whatever else was said.
+    const STOP: [&str; 12] = [
+        "usage limit",
+        "hit your",
+        "spend limit",
+        "credit",
+        "quota",
+        "budget",
+        "log in",
+        "logged in",
+        "login",
+        "authenticat",
+        "api key",
+        "certificate",
+    ];
+    const TRY_AGAIN: [&str; 26] = [
+        // The server failed or is overloaded.
+        "api error: 5",
+        "unexpected status 5",
+        "last status: 5",
+        "last status: 429",
+        "rejected (429)",
+        "rate limit exceeded",
+        "temporarily limiting requests",
+        "overloaded",
+        "high load",
+        "high demand",
+        "capacity",
+        // The connection dropped, or the answer did not arrive whole.
+        "unable to connect",
+        "can't reach the api",
+        "no internet",
+        "connection refused",
+        "connection dropped",
+        "connection failed",
+        "socket is closed",
+        "stream disconnected",
+        "reading the server response",
+        "response above may be incomplete",
+        "response was produced",
+        // It took too long.
+        "timed out",
+        "timeout",
+        "no response from api",
+        // Another call was renewing the login that all of them share.
+        "usually transient",
+    ];
+    let said = said
+        .to_lowercase()
+        // "temporarily limiting requests (not your usage limit)"
+        .replace("not your usage limit", "");
+    let has = |list: &[&str]| list.iter().any(|words| said.contains(words));
+    !has(&STOP) && has(&TRY_AGAIN)
 }
 
 fn kill_group(child: &mut std::process::Child) {
@@ -388,5 +471,94 @@ mod tests {
         assert!(p.contains("A mint toothpaste."));
         assert!(p.contains("/tmp/mint.png"));
         assert!(p.contains("How likely are you to purchase the product?"));
+    }
+
+    /// The exact messages of Claude Code's error reference and Codex's source.
+    #[test]
+    fn a_dropped_connection_a_timeout_or_an_overloaded_server_is_worth_another_try() {
+        for said in [
+            "API Error: 500 Internal server error. This is a server-side issue, usually temporary \
+             — try again in a moment. If it persists, check https://status.claude.com.",
+            "API Error: 502 Bad Gateway",
+            "API Error: Repeated 529 Overloaded errors. The API is at capacity — this is usually \
+             temporary. Try again in a moment. If it persists, check https://status.claude.com.",
+            "Opus is experiencing high load. Switch to Sonnet.",
+            "API Error: Server is temporarily limiting requests (not your usage limit)",
+            "API Error: Request rejected (429) · Too Many Requests",
+            "Request timed out",
+            "API Error: No response from API (waited 3m, then 10m on the retry).",
+            "API Error: Connection lost mid-response. The response above may be incomplete.",
+            "API Error: The response stopped arriving. The response above may be incomplete.",
+            "The response stalled before a response was produced",
+            "Part of the response never arrived and no response was produced. Try again.",
+            "Unable to connect to API. Check your internet connection",
+            "Unable to connect to API (ECONNREFUSED)",
+            "Connection refused — a firewall or proxy may be blocking it (ConnectionRefused)",
+            "Can't reach the API server — check your internet or DNS (ENOTFOUND)",
+            "No internet route — check your connection or VPN (EHOSTUNREACH)",
+            "Connection dropped (ECONNRESET)",
+            "Socket is closed",
+            "Failed to refresh OAuth token: another Claude Code process is refreshing it or \
+             exited mid-refresh. This is usually transient; retry in a minute, and if it persists \
+             close other Claude Code processes or sign in again",
+            "ERROR: stream disconnected before completion: error sending request",
+            "ERROR: request timed out",
+            "ERROR: rate limit exceeded: Please try again in 1.2s.",
+            "ERROR: Connection failed: error sending request",
+            "ERROR: Error while reading the server response: error decoding response body",
+            "ERROR: exceeded retry limit, last status: 429 Too Many Requests",
+            "ERROR: unexpected status 503 Service Unavailable: upstream connect error",
+            "ERROR: Selected model is at capacity. Please try a different model.",
+            "ERROR: We’re currently experiencing high demand, which may cause temporary errors.",
+        ] {
+            assert!(another_try_can_fix(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_limit_a_login_a_setup_problem_or_an_unknown_error_is_not_worth_another_try() {
+        for said in [
+            "You've hit your session limit · resets 3:45pm",
+            "You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage",
+            "spend limit reached · resets Dec 1",
+            "Credit balance is too low",
+            "Not logged in · Please run /login",
+            "Invalid API key · Fix external API key",
+            "Failed to authenticate. API Error: 401 OAuth access token has expired",
+            "Failed to authenticate: OAuth token revoked. Please log in again or contact your \
+             administrator.",
+            "Failed to refresh OAuth token: the disk that holds the Claude Code config directory \
+             is full",
+            "Unable to connect to API: SSL certificate verification failed \
+             (UNABLE_TO_GET_ISSUER_CERT_LOCALLY).",
+            "Couldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy refused the tunnel",
+            "ERROR: You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to \
+             purchase more credits or try again at 3:45 PM.",
+            "ERROR: Your workspace is out of credits. Add credits to continue.",
+            "ERROR: Quota exceeded. Check your plan and billing details.",
+            "ERROR: budget reached",
+            "ERROR: exceeded retry limit, last status: 401 Unauthorized",
+            "ERROR: unexpected status 400 Bad Request: the model is not supported",
+            // A warning about something else does not hide the real reason.
+            "Warning: a settings request timed out Not logged in · Please run /login",
+            "something new",
+            "",
+        ] {
+            assert!(!another_try_can_fix(said), "{said}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_that_takes_too_long_is_worth_another_try() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let started = Instant::now();
+        let e = run_with_timeout(cmd, "", Duration::from_millis(200)).unwrap_err();
+        assert!(e.is::<TryAgain>(), "{e:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "it was stopped"
+        );
     }
 }
