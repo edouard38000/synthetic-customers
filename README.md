@@ -86,7 +86,7 @@ The project is two parts that work together:
 - **It works for everyday products the AI knows well** (snacks, toothpaste, household goods). For
   an idea unlike anything in the model's training data, such as a new category or a niche
   technical product, the customers are guessing and the result means little.
-- **Gender and region are not reported.** They shape who the Synthetic customers are, but the
+- **Results by gender and region are not reported.** They shape who the Synthetic customers are, but the
   paper found the method doesn't reproduce real differences by gender or region, so the report
   breaks results down by age and income only.
 - **It works in English.** The default Scorer compares each answer with reference sentences written
