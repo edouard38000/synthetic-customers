@@ -148,15 +148,19 @@ impl Computer {
         }
     }
 
-    /// Pastes the install command from the README.
+    /// Pastes the install command from the README into a bash terminal.
     fn install(&self) -> Output {
+        self.install_from("/bin/bash")
+    }
+
+    fn install_from(&self, shell: &str) -> Output {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
         Command::new("/bin/sh")
             .stdin(fs::File::open(script).unwrap())
             .env_clear()
             .env("HOME", self.path("home"))
             .env("PATH", self.path("bin"))
-            .env("SHELL", "/bin/bash")
+            .env("SHELL", shell)
             .env("TMPDIR", self.path("tmp"))
             .env("GITHUB", self.path("github"))
             .output()
@@ -392,4 +396,63 @@ fn a_download_that_is_missing_or_damaged_installs_nothing() {
         );
         assert_eq!(computer.files_at_home(), Vec::<String>::new());
     }
+}
+
+#[test]
+fn a_folder_that_is_not_on_the_path_comes_with_the_line_that_fixes_it() {
+    for (shell, startup_file) in [("/bin/bash", ".bashrc"), ("/usr/bin/zsh", ".zshrc")] {
+        let computer = Computer::new();
+        let run = computer.install_from(shell);
+        let said = String::from_utf8(run.stdout).unwrap();
+        assert!(said.contains("not on your PATH"), "{said}");
+
+        // Paste the line it shows, then open a new terminal window and use the command.
+        let line = said
+            .lines()
+            .find(|line| line.starts_with("  echo "))
+            .unwrap_or_else(|| panic!("{said}"));
+        let new_window =
+            format!("{line}\n. \"$HOME/{startup_file}\"\nsynthetic-customers --version");
+        let run = Command::new("/bin/sh")
+            .args(["-c", &new_window])
+            .env_clear()
+            .env("HOME", computer.path("home"))
+            .env("PATH", computer.path("bin"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(run.stdout).unwrap(),
+            "synthetic-customers 9.8.7\n"
+        );
+    }
+}
+
+#[test]
+fn it_says_what_to_do_next_and_when_the_claude_command_is_missing() {
+    let computer = Computer::new();
+    let get_claude = "curl -fsSL https://claude.ai/install.sh | bash";
+
+    let said = computer.install_ok();
+    assert!(said.contains(get_claude), "{said}");
+    assert!(said.contains("desktop app"), "{said}");
+    assert!(said.contains("restart"), "{said}");
+
+    computer.add_command("claude", "#!/bin/sh\n");
+    let said = computer.install_ok();
+    assert!(!said.contains(get_claude), "{said}");
+    assert!(said.contains("restart"), "{said}");
+}
+
+#[test]
+fn codex_gets_the_skill_only_when_it_is_on_this_computer() {
+    let computer = Computer::new();
+    computer.install_ok();
+    assert!(!computer.home(".agents").exists());
+
+    computer.add_command("codex", "#!/bin/sh\n");
+    computer.install_ok();
+    assert_eq!(
+        computer.read(".agents/skills/synthetic-customers/SKILL.md"),
+        "skill 9.8.7, in this release\n"
+    );
 }

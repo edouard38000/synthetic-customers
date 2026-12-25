@@ -16,6 +16,10 @@ set -eu
 
 REPO="edouard38000/synthetic-customers"
 BIN="synthetic-customers"
+TRY_AGAIN="Nothing was installed. Check your internet connection, then run the same command again."
+FROM_SOURCE="You can build it from source instead. This needs Rust (https://rustup.rs):
+  cargo install --locked --git https://github.com/$REPO
+Then copy the skill by hand, as shown in https://github.com/$REPO/blob/main/docs/install.md"
 
 say() { printf '%s\n' "$*"; }
 fail() {
@@ -67,14 +71,11 @@ detect_target() {
 		;;
 	Linux)
 		case "$arch" in
-		x86_64 | amd64)
-			# The Linux build needs glibc; musl systems such as Alpine can't run it.
-			if ls /lib/ld-musl-* >/dev/null 2>&1; then
-				fail "no prebuilt binary for musl Linux (e.g. Alpine) yet; build from source with: cargo install --git https://github.com/$REPO"
-			fi
-			echo "x86_64-unknown-linux-gnu"
+		x86_64 | amd64) echo "x86_64-unknown-linux-gnu" ;;
+		*)
+			fail "no prebuilt binary for Linux on $arch yet.
+$FROM_SOURCE"
 			;;
-		*) fail "no prebuilt binary for Linux on $arch yet; build from source with: cargo install --git https://github.com/$REPO" ;;
 		esac
 		;;
 	MINGW* | MSYS* | CYGWIN*)
@@ -84,6 +85,22 @@ detect_target() {
 		fail "unsupported system: $os"
 		;;
 	esac
+}
+
+# Says in plain words why the downloaded command does not start.
+does_not_start() {
+	# does_not_start EXIT_CODE FILE_WITH_ITS_MESSAGE
+	why=""
+	# An old glibc is named in the message. A Linux without glibc can't start the file at all,
+	# which the shell reports as 127.
+	if [ "$(uname -s)" = "Linux" ] && { [ "$1" -eq 127 ] || grep -q GLIBC_ "$2"; }; then
+		why="It needs a newer Linux, with glibc 2.35 or later (a system library), such as Ubuntu 22.04 or Debian 12.
+Alpine Linux does not have it.
+"
+	fi
+	cat "$2" >&2
+	fail "the downloaded $BIN does not start on this computer (exit code $1), so nothing was installed.
+$why$FROM_SOURCE"
 }
 
 # Puts the new skill into a folder that skills are read from. A different copy that is already
@@ -129,16 +146,21 @@ main() {
 		base="https://github.com/$REPO/releases/download/$version"
 	fi
 
+	# Copied here first and renamed at the end, so a running copy is never left half-written.
+	staged="$install_dir/$BIN.tmp"
+
 	tmp=$(mktemp -d)
-	trap 'rm -rf "$tmp"' EXIT
+	trap 'rm -rf "$tmp" "$staged"' EXIT
 	trap 'exit 130' INT
 	trap 'exit 143' TERM
 
 	say "Downloading $BIN ($version) for $target..."
 	download "$base/$archive" "$tmp/$archive" ||
-		fail "could not download $base/$archive (is there a published release $version?)"
+		fail "could not download $base/$archive (is there a published release $version?)
+$TRY_AGAIN"
 	download "$base/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt" ||
-		fail "could not download the checksum file $base/SHA256SUMS.txt"
+		fail "could not download the checksum file $base/SHA256SUMS.txt
+$TRY_AGAIN"
 
 	expected=$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS.txt")
 	[ -n "$expected" ] || fail "no checksum listed for $archive"
@@ -153,18 +175,22 @@ main() {
 	[ -f "$src" ] || fail "the download did not contain $BIN"
 
 	mkdir -p "$install_dir"
-	# Copy then rename, so a running copy is never left half-written.
-	cp "$src" "$install_dir/$BIN.tmp"
-	chmod 755 "$install_dir/$BIN.tmp"
-	installed=$("$install_dir/$BIN.tmp" --version)
+	cp "$src" "$staged"
+	chmod 755 "$staged"
+	code=0
+	installed=$("$staged" --version 2>"$tmp/message") || code=$?
+	[ "$code" -eq 0 ] || does_not_start "$code" "$tmp/message"
 	installed=${installed##* }
 
 	# The skill of the same release, from the source GitHub offers for its tag.
 	source="https://github.com/$REPO/archive/refs/tags/v$installed.tar.gz"
-	download "$source" "$tmp/source.tar.gz" || fail "could not download $source"
+	download "$source" "$tmp/source.tar.gz" ||
+		fail "could not download the skill from $source
+$TRY_AGAIN"
 	tar -xzf "$tmp/source.tar.gz" -C "$tmp"
 
-	mv -f "$install_dir/$BIN.tmp" "$install_dir/$BIN"
+	# Everything is here and works: from now on things change.
+	mv -f "$staged" "$install_dir/$BIN"
 	copy_skill "$tmp/$BIN-$installed/skills/$BIN" "$HOME/.claude/skills"
 
 	say ""
