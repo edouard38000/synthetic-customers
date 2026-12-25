@@ -318,7 +318,7 @@ fn run_with_timeout(mut cmd: Command, input: &str, timeout: Duration) -> Result<
 /// Claude Code's error reference (code.claude.com/docs/en/errors) and of
 /// Codex's source (codex-rs/protocol/src/error.rs).
 fn another_try_can_fix(said: &str) -> bool {
-    /// A limit, a login or a setup problem, whatever else was said.
+    /// A limit, a login or a setup problem, whatever else the error says.
     const STOP: [&str; 12] = [
         "usage limit",
         "hit your",
@@ -333,7 +333,7 @@ fn another_try_can_fix(said: &str) -> bool {
         "api key",
         "certificate",
     ];
-    const TRY_AGAIN: [&str; 26] = [
+    const TRY_AGAIN: [&str; 25] = [
         // The server failed or is overloaded.
         "api error: 5",
         "unexpected status 5",
@@ -356,7 +356,6 @@ fn another_try_can_fix(said: &str) -> bool {
         "socket is closed",
         "stream disconnected",
         "reading the server response",
-        "response above may be incomplete",
         "response was produced",
         // It took too long.
         "timed out",
@@ -370,7 +369,9 @@ fn another_try_can_fix(said: &str) -> bool {
         // "temporarily limiting requests (not your usage limit)"
         .replace("not your usage limit", "");
     let has = |list: &[&str]| list.iter().any(|words| said.contains(words));
-    !has(&STOP) && has(&TRY_AGAIN)
+    // The half answer stands before this notice, and "over my budget" in it is
+    // not a limit.
+    said.contains("response above may be incomplete") || (!has(&STOP) && has(&TRY_AGAIN))
 }
 
 /// Stop a call and everything it started. On Unix it is asked first and forced

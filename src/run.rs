@@ -26,6 +26,10 @@ pub const RUN_FILE_COPY: &str = "run.toml";
 /// What a resumed run needs besides the run file: the seed that picked the
 /// Synthetic customers, so a resume asks exactly the same ones.
 pub const STATE_FILE: &str = "run-state.json";
+/// Locked for as long as a survey or a re-score writes to the results folder.
+/// The system lets go of it when the program ends, however it ends, so the
+/// empty file can stay.
+const LOCK_FILE: &str = ".lock";
 
 /// A scored answer: one Synthetic customer's answer and its score.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +159,28 @@ pub struct RunSetup<'a> {
     pub retry_pause: Duration,
 }
 
+/// Keep every other survey out of the results folder until the returned file is
+/// dropped. Each one writes the whole data file from its own copy, so of two
+/// side by side the last to write would throw the other's answers away.
+fn lock(out_dir: &Path, then: &str) -> Result<std::fs::File> {
+    let path = out_dir.join(LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    // Any other error means that this file system has no locks: go on without.
+    if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+        bail!(
+            "another survey is still writing to {}. Wait for it to end, or stop it with \
+             Ctrl-C, then run the same command {then}.",
+            out_dir.display()
+        );
+    }
+    Ok(file)
+}
+
 /// Ask every Synthetic customer not yet answered, `concurrency` at a time,
 /// appending each answer to the data file as it arrives (before scoring
 /// it), score the answers in batches, then write the report. A call that fails
@@ -172,6 +198,7 @@ pub fn run(
 ) -> Result<RunOutput> {
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("cannot create output folder {}", out_dir.display()))?;
+    let _lock = lock(out_dir, "with --resume")?;
     let data_path = out_dir.join(DATA_FILE);
     let state_path = out_dir.join(STATE_FILE);
     let has_answers = std::fs::metadata(&data_path).is_ok_and(|m| m.len() > 0);
