@@ -596,21 +596,25 @@ fn civil_date(days: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Read the data file, skipping a last line cut short by an interruption.
+/// Read the data file, skipping a last line cut short by an interruption. It
+/// is read as bytes, because the cut can fall inside a character (an accent,
+/// an emoji), which leaves a file that is not valid text.
 /// A customer saved twice (unscored, then scored) keeps one line, the scored
 /// one; two different answers for one customer are an error.
 #[doc(hidden)]
 pub fn load_records(path: &Path) -> Result<Vec<SavedAnswer>> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let lines: Vec<&[u8]> = bytes
+        .split(|&b| b == b'\n')
+        .filter(|l| !l.trim_ascii().is_empty())
+        .collect();
     let mut records: Vec<SavedAnswer> = Vec::new();
     let mut seen: std::collections::HashMap<(String, usize), usize> =
         std::collections::HashMap::new();
     for (n, line) in lines.iter().enumerate() {
-        let r: SavedAnswer = match serde_json::from_str(line) {
+        let r: SavedAnswer = match serde_json::from_slice(line) {
             Ok(r) => r,
-            Err(_) if n + 1 == lines.len() && !text.ends_with('\n') => continue,
+            Err(_) if n + 1 == lines.len() && !bytes.ends_with(b"\n") => continue,
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!(
