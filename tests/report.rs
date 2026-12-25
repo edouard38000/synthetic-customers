@@ -396,6 +396,45 @@ fn html_is_one_offline_file_with_svg_charts_and_escaped_text() {
     );
 }
 
+/// Every colour a Concept has in the HTML page: its bar in the ranking (the first chart), then
+/// each legend entry and each bar of the age and income charts.
+fn colours(html: &str, concept: &str) -> Vec<String> {
+    let ranking = &html[html.find(&format!(">{concept}</text>")).unwrap()..];
+    let bar = ranking.find("fill=\"").unwrap() + "fill=\"".len();
+    let mut colours = vec![ranking[bar..bar + 7].to_string()];
+    for marker in [
+        format!("\"></i>{concept}<"),
+        format!("\"><title>{concept}: "),
+    ] {
+        colours.extend(
+            html.match_indices(&marker)
+                .map(|(at, _)| html[at - 7..at].to_string()),
+        );
+    }
+    colours
+}
+
+#[test]
+fn a_concept_keeps_its_colour_in_every_chart() {
+    // The first Concept in the run file comes last in the ranking.
+    let f = Fixture::new(&format!(
+        "scorer = \"fake\"\nseed = 5\ncustomers_per_concept = 60\n\
+         [[concepts]]\nname = \"Charcoal toothpaste\"\ntext = \"Black, with charcoal.\"\n\
+         [[concepts]]\nname = \"Mint toothpaste\"\ntext = \"Real mint leaves.\"\n{MIX}"
+    ));
+    ok(&f.run(&["--html"]));
+    assert!(f.md().contains("| 1 | Mint toothpaste |"), "{}", f.md());
+    let html = std::fs::read_to_string(f.path("out/report.html")).unwrap();
+    let charcoal = colours(&html, "Charcoal toothpaste");
+    let mint = colours(&html, "Mint toothpaste");
+    for concept in [&charcoal, &mint] {
+        // The ranking, two legends, and a bar for each of the six age and income groups.
+        assert!(concept.len() >= 9, "{concept:?}");
+        assert!(concept.iter().all(|c| *c == concept[0]), "{concept:?}");
+    }
+    assert_ne!(charcoal[0], mint[0]);
+}
+
 #[test]
 fn re_reporting_and_re_scoring_a_saved_run_ask_nobody() {
     let f = Fixture::new(&full_run_file());
