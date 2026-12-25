@@ -6,9 +6,11 @@ use synthetic_customers::anchors::{AnchorSet, anchor_sets};
 use synthetic_customers::embedder::{Embedder, FakeEmbedder};
 use synthetic_customers::hosted_scorer::{HostedEmbedder, Provider};
 use synthetic_customers::local_scorer::{self, DEFAULT_MODEL, LocalEmbedder};
-use synthetic_customers::respondent::{self, CliRespondent, FakeRespondent, Respondent};
+use synthetic_customers::respondent::{CliRespondent, FakeRespondent, Respondent};
 use synthetic_customers::run::{self, RunSetup};
-use synthetic_customers::run_file::{RespondentChoice, RunFile, ScorerChoice};
+use synthetic_customers::run_file::{
+    DEFAULT_CUSTOMERS_PER_CONCEPT, Model, RespondentChoice, RunFile, ScorerChoice,
+};
 use synthetic_customers::ssr::{DEFAULT_EPSILON, SsrScorer};
 
 /// Test a product idea on AI-played Synthetic customers.
@@ -235,17 +237,32 @@ fn build_scorer(choice: ScorerChoice) -> Result<(Box<dyn Embedder>, Vec<AnchorSe
 
 /// Check what a run needs and download the local Scorer's model once.
 fn setup_command() -> Result<()> {
-    let runners: Vec<&str> = ["claude", "codex"]
-        .into_iter()
-        .filter(|name| respondent::is_installed(name))
-        .collect();
+    let runners: Vec<CliRespondent> = [
+        CliRespondent::Claude(Model::default()),
+        CliRespondent::Codex,
+    ]
+    .into_iter()
+    .filter(CliRespondent::is_installed)
+    .collect();
     if runners.is_empty() {
         println!(
             "warning: neither `claude` nor `codex` is on the PATH; real Synthetic customers \
              need one of them"
         );
     } else {
-        println!("Synthetic customers can run with: {}", runners.join(", "));
+        let names: Vec<&str> = runners.iter().map(CliRespondent::name).collect();
+        println!("Synthetic customers can run with: {}", names.join(", "));
+    }
+    for runner in &runners {
+        if let Some(variable) = runner.paying_key() {
+            println!(
+                "warning: surveys with `{}` are billed to the API key in the {variable} \
+                 environment variable, not to your subscription: one call per Synthetic \
+                 customer, {DEFAULT_CUSTOMERS_PER_CONCEPT} per Concept unless the run file says \
+                 otherwise. To use your subscription, remove that variable.",
+                runner.name()
+            );
+        }
     }
 
     let cache = local_scorer::cache_dir()?;

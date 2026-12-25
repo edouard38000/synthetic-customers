@@ -2,7 +2,8 @@
 //!
 //! Real Respondents run one subprocess per Synthetic customer: `claude -p`
 //! (Claude Code) or `codex exec` (Codex). They inherit the user's own sign-in
-//! from the environment; this tool never reads, passes or logs a key or token.
+//! from the environment; this tool never passes or logs a key or token. It only
+//! looks whether an API key is set, to say that the key pays for the calls.
 
 use crate::customer_mix::SyntheticCustomer;
 use crate::run_file::{Concept, Model};
@@ -10,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use indexmap::IndexMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,6 +31,12 @@ pub trait Respondent: Send + Sync {
     /// run starts.
     fn seconds_per_answer(&self) -> f64 {
         10.0
+    }
+
+    /// The environment variable whose API key pays for the calls, if one does:
+    /// a run says so before it asks anyone.
+    fn paying_key(&self) -> Option<&'static str> {
+        None
     }
 }
 
@@ -75,24 +82,6 @@ pub enum CliRespondent {
     Codex,
 }
 
-/// The full path of `claude` or `codex`, or the bare name when it is not on the
-/// PATH, so that starting it gives the usual error. On Windows a bare name only
-/// ever finds an `.exe`, and npm installs `claude.cmd` and `codex.cmd`.
-fn find(program: &str) -> PathBuf {
-    which::which(program).unwrap_or_else(|_| program.into())
-}
-
-/// Whether `claude` or `codex` is on the PATH and starts.
-pub fn is_installed(program: &str) -> bool {
-    Command::new(find(program))
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 /// How long one Synthetic customer may take before the call is stopped.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -100,11 +89,26 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 
 impl CliRespondent {
+    /// The program's name, as in the run file's `respondent`.
+    pub fn name(&self) -> &'static str {
+        match self {
+            CliRespondent::Claude(_) => "claude",
+            CliRespondent::Codex => "codex",
+        }
+    }
+
+    /// Starts the program by its full path: on Windows the bare name only ever
+    /// finds an `.exe`, and npm installs `claude.cmd` and `codex.cmd`. A program
+    /// that is not on the PATH keeps its bare name and fails to start.
+    fn start(&self) -> Command {
+        Command::new(which::which(self.name()).unwrap_or_else(|_| self.name().into()))
+    }
+
     /// `image` is the private copy of the Concept's image, if any.
     fn command(&self, image: Option<&Path>, work: &Path, last_message: &Path) -> Command {
+        let mut cmd = self.start();
         match self {
             CliRespondent::Claude(model) => {
-                let mut cmd = Command::new(find("claude"));
                 cmd.args(["-p", "--model", model.as_str(), "--output-format", "text"])
                     .args(["--no-session-persistence", "--disable-slash-commands"])
                     .args(["--strict-mcp-config", "--setting-sources", ""]);
@@ -119,7 +123,6 @@ impl CliRespondent {
                 cmd
             }
             CliRespondent::Codex => {
-                let mut cmd = Command::new(find("codex"));
                 // `-` (prompt on stdin) comes before `--image`, which takes
                 // several values and would swallow it.
                 cmd.args(["exec", "--skip-git-repo-check", "--sandbox", "read-only"])
@@ -141,14 +144,22 @@ impl CliRespondent {
         }
     }
 
+    /// Whether the program is on the PATH and starts.
+    pub fn is_installed(&self) -> bool {
+        self.start()
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
     /// Fail early, before any customer is asked, when the command-line
     /// runner is not installed.
     pub fn check_installed(&self) -> Result<()> {
-        let name = match self {
-            CliRespondent::Claude(_) => "claude",
-            CliRespondent::Codex => "codex",
-        };
-        if !is_installed(name) {
+        if !self.is_installed() {
+            let name = self.name();
             bail!(
                 "`{name}` is not installed or not on the PATH: real Synthetic customers need \
                  {} (respondent = \"{name}\" in the run file)",
@@ -221,6 +232,18 @@ impl Respondent for CliRespondent {
             CliRespondent::Claude(Model::Opus) => 20.0,
             CliRespondent::Codex => 20.0,
         }
+    }
+
+    /// `claude -p` and `codex exec` both use this key instead of the user's
+    /// subscription whenever it is set. Its value is never kept or shown.
+    fn paying_key(&self) -> Option<&'static str> {
+        let variable = match self {
+            CliRespondent::Claude(_) => "ANTHROPIC_API_KEY",
+            CliRespondent::Codex => "CODEX_API_KEY",
+        };
+        std::env::var_os(variable)
+            .is_some_and(|key| !key.is_empty())
+            .then_some(variable)
     }
 }
 
