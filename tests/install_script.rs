@@ -1,6 +1,7 @@
 //! `install.sh`, the one command a newcomer pastes. It runs here as they run it, piped into `sh`,
 //! in a throwaway home folder. A stand-in `curl` hands over a made-up release from a local folder
 //! laid out like GitHub's, and the PATH holds only everyday commands: no git, no sudo, no network.
+//! `install.ps1` runs the same way where PowerShell is installed, as on GitHub's machines.
 #![cfg(unix)]
 
 use std::env;
@@ -31,7 +32,7 @@ if [ "$1" = "-m" ]; then echo x86_64; else echo Linux; fi
 "#;
 
 /// The everyday commands the script may use. git is not one of them.
-const EVERYDAY: [&str; 19] = [
+const EVERYDAY: [&str; 16] = [
     "awk",
     "cat",
     "chmod",
@@ -39,15 +40,12 @@ const EVERYDAY: [&str; 19] = [
     "cut",
     "date",
     "diff",
-    "dirname",
     "grep",
     "gzip",
-    "ls",
     "mkdir",
     "mktemp",
     "mv",
     "rm",
-    "sh",
     "sha256sum",
     "shasum",
     "tar",
@@ -67,11 +65,8 @@ impl Computer {
             fs::create_dir(computer.path(folder)).unwrap();
         }
         for name in EVERYDAY {
-            let found = env::split_paths(&env::var_os("PATH").unwrap())
-                .map(|folder| folder.join(name))
-                .find(|file| file.is_file());
             // sha256sum is missing on some Macs and shasum on some Linux systems.
-            if let Some(file) = found {
+            if let Some(file) = find_command(name) {
                 symlink(file, computer.path("bin").join(name)).unwrap();
             }
         }
@@ -99,17 +94,26 @@ impl Computer {
         write_command(&self.path("bin").join(name), script);
     }
 
+    fn publish(&self, version: &str, tool: &str) {
+        self.publish_for(TARGET, "synthetic-customers", "tar.gz", version, tool);
+    }
+
+    fn publish_for_windows(&self, version: &str, tool: &str) {
+        let target = "x86_64-pc-windows-msvc";
+        self.publish_for(target, "synthetic-customers.exe", "zip", version, tool);
+    }
+
     /// Publishes a release as this repository does: the archive with the tool, its checksums, and
     /// the source of the tag, which GitHub offers for every release.
-    fn publish(&self, version: &str, tool: &str) {
+    fn publish_for(&self, target: &str, file: &str, ending: &str, version: &str, tool: &str) {
         let repo = self.path("github/edouard38000/synthetic-customers");
         let work = tempfile::tempdir().unwrap();
 
-        let name = format!("synthetic-customers-{TARGET}");
-        write_command(&work.path().join(&name).join("synthetic-customers"), tool);
+        let name = format!("synthetic-customers-{target}");
+        write_command(&work.path().join(&name).join(file), tool);
         let release = repo.join("releases/latest/download");
         fs::create_dir_all(&release).unwrap();
-        let archive = format!("{name}.tar.gz");
+        let archive = format!("{name}.{ending}");
         pack(work.path(), &name, &release.join(&archive));
         let sum = Command::new("sh")
             .args(["-c", "sha256sum \"$1\" 2>/dev/null || shasum -a 256 \"$1\""])
@@ -120,16 +124,8 @@ impl Computer {
         fs::write(release.join("SHA256SUMS.txt"), sum.stdout).unwrap();
 
         for (folder, archive, note) in [
-            (
-                version,
-                format!("refs/tags/v{version}.tar.gz"),
-                "in this release",
-            ),
-            (
-                "main",
-                "refs/heads/main.tar.gz".to_string(),
-                "not released yet",
-            ),
+            (version, format!("refs/tags/v{version}"), "in this release"),
+            ("main", "refs/heads/main".to_string(), "not released yet"),
         ] {
             let source = format!("synthetic-customers-{folder}");
             let skill = work
@@ -143,7 +139,7 @@ impl Computer {
                 format!("skill {version}, {note}\n"),
             )
             .unwrap();
-            let archive = repo.join("archive").join(archive);
+            let archive = repo.join("archive").join(format!("{archive}.{ending}"));
             fs::create_dir_all(archive.parent().unwrap()).unwrap();
             pack(work.path(), &source, &archive);
         }
@@ -173,6 +169,35 @@ impl Computer {
             "temporary files left behind: {run:?}"
         );
         run
+    }
+
+    /// Pastes the Windows install command. Only the download is a stand-in; the files land in
+    /// this home folder, because Windows keeps them there too.
+    fn install_in_powershell(&self, pwsh: &Path) -> Output {
+        let paste = r"
+            function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {
+                $file = $Uri -replace '^https://github\.com', $env:GITHUB
+                Copy-Item -LiteralPath $file -Destination $OutFile
+            }
+            Get-Content -Raw -LiteralPath $env:SCRIPT | Invoke-Expression
+        ";
+        Command::new(pwsh)
+            .args(["-NoProfile", "-NonInteractive", "-Command", paste])
+            .env_clear()
+            .env("HOME", self.path("powershell"))
+            .env("PATH", self.path("bin"))
+            .env("TMPDIR", self.path("tmp"))
+            .env("USERPROFILE", self.path("home"))
+            .env("LOCALAPPDATA", self.home("AppData/Local"))
+            .env("PROCESSOR_ARCHITECTURE", "AMD64")
+            .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+            .env("GITHUB", self.path("github"))
+            .env(
+                "SCRIPT",
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("install.ps1"),
+            )
+            .output()
+            .unwrap()
     }
 
     /// Installs, and gives what the script said.
@@ -215,6 +240,12 @@ fn says_version(version: &str) -> String {
     format!("#!/bin/sh\necho \"synthetic-customers {version}\"\n")
 }
 
+fn find_command(name: &str) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|folder| folder.join(name))
+        .find(|file| file.is_file())
+}
+
 fn write_command(file: &Path, script: &str) {
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(file, script).unwrap();
@@ -222,11 +253,15 @@ fn write_command(file: &Path, script: &str) {
 }
 
 fn pack(folder: &Path, name: &str, archive: &Path) {
-    let done = Command::new("tar")
-        .arg("-czf")
-        .arg(archive)
-        .arg("-C")
-        .args([folder.as_os_str(), name.as_ref()])
+    let (program, options) = if archive.extension() == Some("zip".as_ref()) {
+        ("zip", "-qr")
+    } else {
+        ("tar", "-czf")
+    };
+    let done = Command::new(program)
+        .arg(options)
+        .args([archive.as_os_str(), name.as_ref()])
+        .current_dir(folder)
         .status()
         .unwrap();
     assert!(done.success());
@@ -536,4 +571,71 @@ fn the_skill_goes_where_claude_code_was_told_to_keep_its_files() {
         "skill 9.8.7, in this release\n"
     );
     assert!(!computer.home(".claude").exists());
+}
+
+#[test]
+fn the_windows_script_does_the_same_in_powershell() {
+    let Some(pwsh) = find_command("pwsh") else {
+        let on_github = env::var_os("GITHUB_ACTIONS").is_some();
+        assert!(
+            !on_github,
+            "PowerShell is missing, so install.ps1 is not checked"
+        );
+        return;
+    };
+    let computer = Computer::new();
+    computer.publish_for_windows("9.8.7", &says_version("9.8.7"));
+    let tool = "AppData/Local/Programs/synthetic-customers/bin/synthetic-customers.exe";
+    let install_ok = || {
+        let run = computer.install_in_powershell(&pwsh);
+        assert!(run.status.success(), "{run:?}");
+        String::from_utf8(run.stdout).unwrap()
+    };
+
+    let said = install_ok();
+    assert_eq!(computer.read(tool), says_version("9.8.7"));
+    assert_eq!(
+        computer.read(&format!("{SKILL}/SKILL.md")),
+        "skill 9.8.7, in this release\n"
+    );
+    assert!(
+        said.contains("Installed synthetic-customers 9.8.7"),
+        "{said}"
+    );
+    assert!(said.contains("not on your PATH"), "{said}");
+    assert!(
+        said.contains("irm https://claude.ai/install.ps1 | iex"),
+        "{said}"
+    );
+
+    let files = computer.files_at_home();
+    let said = install_ok();
+    assert!(said.contains("up to date"), "{said}");
+    assert_eq!(computer.files_at_home(), files);
+
+    fs::write(
+        computer.home(SKILL).join("SKILL.md"),
+        "my own instructions\n",
+    )
+    .unwrap();
+    let said = install_ok();
+    assert_eq!(
+        computer.read(&format!("{SKILL}/SKILL.md")),
+        "skill 9.8.7, in this release\n"
+    );
+    let (_, kept) = said.split_once("Your copy is kept in ").expect(&said);
+    let kept = Path::new(kept.lines().next().unwrap());
+    assert_eq!(
+        fs::read_to_string(kept.join("SKILL.md")).unwrap(),
+        "my own instructions\n"
+    );
+
+    let files = computer.files_at_home();
+    computer.publish_for_windows("9.9.0", "#!/bin/sh\nexit 1\n");
+    let run = computer.install_in_powershell(&pwsh);
+    assert!(!run.status.success(), "{run:?}");
+    let error = String::from_utf8(run.stderr).unwrap();
+    assert!(error.contains("does not start"), "{error}");
+    assert_eq!(computer.files_at_home(), files);
+    assert_eq!(computer.read(tool), says_version("9.8.7"));
 }

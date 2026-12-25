@@ -120,12 +120,12 @@ copy_skill() {
 	fi
 	if [ -e "$dest" ]; then
 		# Next to the skills folder and not in it, where it would be loaded as a second skill.
-		kept=$(mktemp -d "${2%/*}/$BIN-skill-kept-$(date +%Y-%m-%d)-XXXXXX")
-		mv "$dest" "$kept/"
+		{ kept=$(mktemp -d "${2%/*}/$BIN-skill-kept-$(date +%Y-%m-%d)-XXXXXX") && mv "$dest" "$kept/"; } ||
+			fail "could not move the skill you had out of $2, so it was left as it is"
 		say "The skill you had was different from this one. Your copy is kept in $kept/$BIN"
 	fi
-	mkdir -p "$2"
-	cp -R "$1" "$dest"
+	{ mkdir -p "$2" && cp -R "$1" "$dest"; } ||
+		fail "could not write to $2, so the skill is not installed"
 	say "Installed its skill in $2"
 }
 
@@ -180,8 +180,8 @@ $TRY_AGAIN"
 	src="$tmp/$BIN-$target/$BIN"
 	[ -f "$src" ] || fail "the download did not contain $BIN"
 
-	mkdir -p "$install_dir"
-	cp "$src" "$staged"
+	{ mkdir -p "$install_dir" && cp "$src" "$staged"; } ||
+		fail "could not write to $install_dir, so nothing was installed"
 	chmod 755 "$staged"
 	code=0
 	installed=$("$staged" --version 2>"$tmp/message") || code=$?
@@ -194,12 +194,13 @@ $TRY_AGAIN"
 		fail "could not download the skill from $source
 $TRY_AGAIN"
 	tar -xzf "$tmp/source.tar.gz" -C "$tmp"
+	skill="$tmp/$BIN-$installed/skills/$BIN"
+	[ -f "$skill/SKILL.md" ] || fail "the download did not contain the skill, so nothing was installed"
 
 	# Everything is here and works: from now on things change.
 	say ""
 	mv -f "$staged" "$install_dir/$BIN"
 	say "Installed $BIN $installed in $install_dir"
-	skill="$tmp/$BIN-$installed/skills/$BIN"
 	copy_skill "$skill" "$claude_skills"
 	if command -v codex >/dev/null 2>&1; then
 		codex_skills="$HOME/.agents/skills"
