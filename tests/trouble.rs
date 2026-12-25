@@ -29,6 +29,17 @@ text = "A black toothpaste with activated charcoal."
 /// Writes one line to the `calls` file, then goes on.
 const COUNT: &str = "cat > /dev/null\necho call >> \"$dir/calls\"\n";
 
+/// The very first call answers at once. A later one waits for the file that its run names in
+/// `GO` (for 20 seconds at most, in case a test fails).
+const ANSWER_ONCE_THEN_WAIT: &str = r#"cat > /dev/null
+echo call >> "$dir/calls"
+n=0
+while [ "$(wc -l < "$dir/calls")" -gt 1 ] && [ ! -e "$dir/$GO" ] && [ $n -lt 200 ]; do
+    sleep 0.1
+    n=$((n + 1))
+done
+echo 'I would buy it, 4.'"#;
+
 struct Survey {
     dir: TempDir,
 }
@@ -76,6 +87,27 @@ impl Survey {
         self.command(extra).output().unwrap()
     }
 
+    /// Start a run beside the others; see [`ANSWER_ONCE_THEN_WAIT`]. The folders of its calls go
+    /// into this survey's folder, because a killed run cannot remove them.
+    fn start(&self, extra: &[&str], go: &str) -> Child {
+        self.command(extra)
+            .env("GO", go)
+            .env("TMPDIR", self.dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn report(&self, extra: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_synthetic-customers"))
+            .arg("report")
+            .arg(self.path("out"))
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+
     fn lines(&self, name: &str) -> usize {
         std::fs::read_to_string(self.path(name))
             .unwrap_or_default()
@@ -88,6 +120,8 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// Claude Code prints the half answer that it got, then the notice: the customer's own words
+/// ("budget") must not be taken for a limit.
 #[test]
 fn a_dropped_connection_is_tried_again_and_the_survey_goes_on() {
     let s = Survey::new("customers_per_concept = 2\nconcurrency = 1");
@@ -95,6 +129,7 @@ fn a_dropped_connection_is_tried_again_and_the_survey_goes_on() {
         "claude",
         &format!(
             "{COUNT}if [ \"$(wc -l < \"$dir/calls\")\" -eq 2 ]; then\n\
+             echo 'It is a bit over my weekly budget, but'\n\
              echo 'API Error: Connection lost mid-response. The response above may be incomplete.'\n\
              exit 1\nfi\necho 'I would probably buy it, 4.'"
         ),
@@ -282,4 +317,52 @@ fn ctrl_c_ends_the_program_at_once_when_no_customer_is_being_asked() {
     let _ = survey.wait();
     assert_eq!(ended.and_then(|status| status.signal()), Some(2));
     assert_eq!(s.lines("calls"), 0);
+}
+
+/// Every run writes the whole data file from its own copy, so of two runs side by side the last
+/// one to write would throw the other one's answers away.
+#[test]
+fn a_second_run_in_the_same_folder_is_refused_and_no_answer_is_lost() {
+    let s = Survey::new("customers_per_concept = 2\nconcurrency = 1");
+    s.stand_in("claude", ANSWER_ONCE_THEN_WAIT);
+    let first = s.start(&[], "go");
+    wait_until("the first run has one answer", || s.lines("calls") == 2);
+    let second = s.start(&["--resume"], "never");
+    wait_until("the second run is refused, or asks a customer", || {
+        !runs(&second.id().to_string()) || s.lines("calls") == 3
+    });
+    let scored_again = s.report(&["--rescore"]);
+    // This one only reads the answers.
+    let reported = s.report(&[]);
+    std::fs::write(s.path("go"), "").unwrap();
+    let first = first.wait_with_output().unwrap();
+    // If it still runs, it now writes the answers that it knows, and ends.
+    press_ctrl_c(&second);
+    let second = second.wait_with_output().unwrap();
+
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(s.lines("out/answers.jsonl"), 4, "the first run's answers");
+    for refused in [&second, &scored_again] {
+        let err = stderr(refused);
+        assert!(!refused.status.success(), "{err}");
+        assert!(err.contains("another survey is still writing to"), "{err}");
+    }
+    assert!(stderr(&second).contains("--resume"), "{}", stderr(&second));
+    assert_eq!(s.lines("calls"), 4, "the second run asked nobody");
+    assert!(reported.status.success(), "{}", stderr(&reported));
+}
+
+/// A call of the killed survey still runs here, as a real one would.
+#[test]
+fn a_survey_that_was_killed_does_not_block_the_next_one() {
+    let s = Survey::new("customers_per_concept = 2\nconcurrency = 1");
+    s.stand_in("claude", ANSWER_ONCE_THEN_WAIT);
+    let mut killed = s.start(&[], "never");
+    wait_until("the second call runs", || s.lines("calls") == 2);
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    std::fs::write(s.path("go"), "").unwrap();
+    let next = s.start(&["--resume"], "go").wait_with_output().unwrap();
+    assert!(next.status.success(), "{}", stderr(&next));
+    assert_eq!(s.lines("out/answers.jsonl"), 4);
 }
