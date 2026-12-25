@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use indexmap::IndexMap;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -75,6 +75,24 @@ pub enum CliRespondent {
     Codex,
 }
 
+/// The full path of `claude` or `codex`, or the bare name when it is not on the
+/// PATH, so that starting it gives the usual error. On Windows a bare name only
+/// ever finds an `.exe`, and npm installs `claude.cmd` and `codex.cmd`.
+fn find(program: &str) -> PathBuf {
+    which::which(program).unwrap_or_else(|_| program.into())
+}
+
+/// Whether `claude` or `codex` is on the PATH and starts.
+pub fn is_installed(program: &str) -> bool {
+    Command::new(find(program))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// How long one Synthetic customer may take before the call is stopped.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -86,7 +104,7 @@ impl CliRespondent {
     fn command(&self, image: Option<&Path>, work: &Path, last_message: &Path) -> Command {
         match self {
             CliRespondent::Claude(model) => {
-                let mut cmd = Command::new("claude");
+                let mut cmd = Command::new(find("claude"));
                 cmd.args(["-p", "--model", model.as_str(), "--output-format", "text"])
                     .args(["--no-session-persistence", "--disable-slash-commands"])
                     .args(["--strict-mcp-config", "--setting-sources", ""]);
@@ -101,7 +119,7 @@ impl CliRespondent {
                 cmd
             }
             CliRespondent::Codex => {
-                let mut cmd = Command::new("codex");
+                let mut cmd = Command::new(find("codex"));
                 // `-` (prompt on stdin) comes before `--image`, which takes
                 // several values and would swallow it.
                 cmd.args(["exec", "--skip-git-repo-check", "--sandbox", "read-only"])
@@ -130,14 +148,7 @@ impl CliRespondent {
             CliRespondent::Claude(_) => "claude",
             CliRespondent::Codex => "codex",
         };
-        let ok = Command::new(name)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
+        if !is_installed(name) {
             bail!(
                 "`{name}` is not installed or not on the PATH: real Synthetic customers need \
                  {} (respondent = \"{name}\" in the run file)",

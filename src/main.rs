@@ -6,7 +6,7 @@ use synthetic_customers::anchors::{AnchorSet, anchor_sets};
 use synthetic_customers::embedder::{Embedder, FakeEmbedder};
 use synthetic_customers::hosted_scorer::{HostedEmbedder, Provider};
 use synthetic_customers::local_scorer::{self, DEFAULT_MODEL, LocalEmbedder};
-use synthetic_customers::respondent::{CliRespondent, FakeRespondent, Respondent};
+use synthetic_customers::respondent::{self, CliRespondent, FakeRespondent, Respondent};
 use synthetic_customers::run::{self, RunSetup};
 use synthetic_customers::run_file::{RespondentChoice, RunFile, ScorerChoice};
 use synthetic_customers::ssr::{DEFAULT_EPSILON, SsrScorer};
@@ -237,15 +237,7 @@ fn build_scorer(choice: ScorerChoice) -> Result<(Box<dyn Embedder>, Vec<AnchorSe
 fn setup_command() -> Result<()> {
     let runners: Vec<&str> = ["claude", "codex"]
         .into_iter()
-        .filter(|name| {
-            std::process::Command::new(name)
-                .arg("--version")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        })
+        .filter(|name| respondent::is_installed(name))
         .collect();
     if runners.is_empty() {
         println!(
