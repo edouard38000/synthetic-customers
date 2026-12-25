@@ -133,7 +133,17 @@ main() {
 	# Copy then rename, so a running copy is never left half-written.
 	cp "$src" "$install_dir/$BIN.tmp"
 	chmod 755 "$install_dir/$BIN.tmp"
+	installed=$("$install_dir/$BIN.tmp" --version)
+	installed=${installed##* }
+
+	# The skill of the same release, from the source GitHub offers for its tag.
+	source="https://github.com/$REPO/archive/refs/tags/v$installed.tar.gz"
+	download "$source" "$tmp/source.tar.gz" || fail "could not download $source"
+	tar -xzf "$tmp/source.tar.gz" -C "$tmp"
+
 	mv -f "$install_dir/$BIN.tmp" "$install_dir/$BIN"
+	mkdir -p "$HOME/.claude/skills"
+	cp -R "$tmp/$BIN-$installed/skills/$BIN" "$HOME/.claude/skills/"
 
 	say ""
 	say "Installed $BIN to $install_dir/$BIN"

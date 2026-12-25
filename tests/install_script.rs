@@ -12,6 +12,8 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 const TARGET: &str = "x86_64-unknown-linux-gnu";
+/// Where Claude Code reads the skill, in the home folder.
+const SKILL: &str = ".claude/skills/synthetic-customers";
 
 /// Copies the file an address names out of the made-up GitHub. Ends with 22 when it isn't there,
 /// as `curl -f` does.
@@ -87,7 +89,8 @@ impl Computer {
     }
 
     fn read(&self, relative_to_home: &str) -> String {
-        fs::read_to_string(self.home(relative_to_home)).unwrap()
+        let file = self.home(relative_to_home);
+        fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()))
     }
 
     /// Puts a command on this computer's PATH.
@@ -167,6 +170,25 @@ impl Computer {
         String::from_utf8(run.stdout).unwrap()
     }
 
+    /// Every file in the home folder, as a path from it.
+    fn files_at_home(&self) -> Vec<String> {
+        let mut files = Vec::new();
+        let mut folders = vec![self.path("home")];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let relative = path.strip_prefix(self.path("home")).unwrap();
+                    files.push(relative.to_str().unwrap().to_string());
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
     fn installed_tool_says(&self) -> String {
         let run = Command::new(self.home(".local/bin/synthetic-customers"))
             .arg("--version")
@@ -208,13 +230,98 @@ fn one_pasted_command_installs_the_tool_and_the_skill_of_the_same_release() {
         computer.installed_tool_says(),
         "synthetic-customers 9.8.7\n"
     );
-    let skill = ".claude/skills/synthetic-customers";
     assert_eq!(
-        computer.read(&format!("{skill}/SKILL.md")),
+        computer.read(&format!("{SKILL}/SKILL.md")),
         "skill 9.8.7, in this release\n"
     );
     assert_eq!(
-        computer.read(&format!("{skill}/reference/run-file.md")),
+        computer.read(&format!("{SKILL}/reference/run-file.md")),
         "run file, in this release\n"
+    );
+}
+
+#[test]
+fn pasting_it_again_updates_both_and_leaves_nothing_extra() {
+    let computer = Computer::new();
+    computer.install_ok();
+    let after_first = computer.files_at_home();
+
+    let said = computer.install_ok();
+
+    assert_eq!(computer.files_at_home(), after_first);
+    assert!(said.contains("up to date"), "{said}");
+
+    computer.publish("9.9.0", &says_version("9.9.0"));
+    computer.install_ok();
+    assert_eq!(
+        computer.installed_tool_says(),
+        "synthetic-customers 9.9.0\n"
+    );
+    assert_eq!(
+        computer.read(&format!("{SKILL}/SKILL.md")),
+        "skill 9.9.0, in this release\n"
+    );
+}
+
+#[test]
+fn a_skill_the_person_changed_is_kept_and_the_script_says_where() {
+    let computer = Computer::new();
+    computer.install_ok();
+    fs::write(
+        computer.home(SKILL).join("SKILL.md"),
+        "my own instructions\n",
+    )
+    .unwrap();
+    fs::write(computer.home(SKILL).join("my-notes.md"), "my notes\n").unwrap();
+
+    let said = computer.install_ok();
+
+    assert_eq!(
+        computer.read(&format!("{SKILL}/SKILL.md")),
+        "skill 9.8.7, in this release\n"
+    );
+    assert!(!computer.home(SKILL).join("my-notes.md").exists());
+    let kept: Vec<String> = computer
+        .files_at_home()
+        .into_iter()
+        .filter(|file| file.ends_with("my-notes.md"))
+        .collect();
+    let [notes] = kept.as_slice() else {
+        panic!("one copy should be kept: {kept:?}\n{said}");
+    };
+    let copy = notes.trim_end_matches("/my-notes.md");
+    assert_eq!(
+        computer.read(&format!("{copy}/SKILL.md")),
+        "my own instructions\n"
+    );
+    assert!(
+        said.contains(computer.home(copy).to_str().unwrap()),
+        "{said}"
+    );
+    // Claude Code loads every skill it finds in this folder, so an old copy must not sit there.
+    assert!(!copy.starts_with(".claude/skills/"), "{copy}");
+}
+
+#[test]
+fn a_skill_folder_that_is_a_link_is_left_alone() {
+    let computer = Computer::new();
+    let own = computer.path("my-skill");
+    fs::create_dir(&own).unwrap();
+    fs::write(own.join("SKILL.md"), "my own instructions\n").unwrap();
+    fs::create_dir_all(computer.home(".claude/skills")).unwrap();
+    symlink(&own, computer.home(SKILL)).unwrap();
+
+    let said = computer.install_ok();
+
+    assert_eq!(fs::read_link(computer.home(SKILL)).unwrap(), own);
+    assert_eq!(
+        fs::read_to_string(own.join("SKILL.md")).unwrap(),
+        "my own instructions\n"
+    );
+    assert_eq!(fs::read_dir(&own).unwrap().count(), 1);
+    assert!(said.contains("link"), "{said}");
+    assert_eq!(
+        computer.installed_tool_says(),
+        "synthetic-customers 9.8.7\n"
     );
 }
