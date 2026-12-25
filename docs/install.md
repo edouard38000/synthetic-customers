@@ -43,9 +43,11 @@ library) older than Ubuntu 22.04's. [Build from source](#build-the-tool-from-sou
 Download the file for your computer and `SHA256SUMS.txt` from the
 [latest release](https://github.com/edouard38000/synthetic-customers/releases/latest), then unpack it
 and copy `synthetic-customers` to a folder on your PATH (the list of folders your terminal looks for
-commands in). For example, on a Mac with Apple Silicon, in the download folder:
+commands in). For example, on a Mac with Apple Silicon:
 
 ```bash
+curl -fsSLO https://github.com/edouard38000/synthetic-customers/releases/latest/download/synthetic-customers-aarch64-apple-darwin.tar.gz
+curl -fsSLO https://github.com/edouard38000/synthetic-customers/releases/latest/download/SHA256SUMS.txt
 shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 tar -xzf synthetic-customers-aarch64-apple-darwin.tar.gz
 mkdir -p ~/.local/bin
@@ -56,7 +58,14 @@ synthetic-customers --version
 If the last line says "command not found", add the folder to your PATH and open a new terminal window:
 
 ```bash
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc    # ~/.bashrc if you use bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc    # with bash: ~/.bash_profile on a Mac, ~/.bashrc on Linux
+```
+
+If you downloaded the files in a browser instead, macOS refuses to open the tool, because it isn't
+signed with an Apple developer account. Allow it once:
+
+```bash
+xattr -d com.apple.quarantine ~/.local/bin/synthetic-customers
 ```
 
 ### The skill
@@ -81,9 +90,11 @@ Copy-Item -Recurse synthetic-customers\skills\synthetic-customers "$env:USERPROF
 Without git, use "Code", then "Download ZIP" on the
 [repository page](https://github.com/edouard38000/synthetic-customers).
 
-Codex reads `~/.agents/skills` instead (not tested yet). To have the skill in one project only, copy it
-to `.claude/skills/` inside that project. If Claude Code is open, restart it so that it finds the
-skill. The skill checks for the tool itself, and offers to install it if it is missing.
+Codex reads `~/.agents/skills` instead (not tested yet). If Claude Code is open, restart it so that it
+finds the skill. The skill checks for the tool itself, and offers to install it if it is missing.
+
+To have the skill in one project only, copy it to `.claude/skills/` inside that project, and install the
+tool by hand as well: the script puts the skill in your home folder, where every project finds it.
 
 ### Build the tool from source
 
