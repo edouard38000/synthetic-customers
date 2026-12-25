@@ -59,7 +59,7 @@ pub fn html(a: &Analysis) -> String {
     if ranked.is_empty() {
         let _ = writeln!(h, "<p>No Synthetic customer has answered yet.</p>");
     } else {
-        let _ = writeln!(h, "{}", ranking_chart(&ranked));
+        let _ = writeln!(h, "{}", ranking_chart(a));
         let _ = writeln!(
             h,
             "<table><thead><tr><th>Rank</th><th>Concept</th><th>Average Purchase intent</th><th>95% band</th><th>Customers</th><th>Against the others</th></tr></thead><tbody>"
@@ -197,6 +197,11 @@ svg{width:100%;height:auto;display:block}svg text{fill:var(--fg);font:12px syste
 .legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:.9em;margin:.4em 0}\
 .legend i{display:inline-block;width:10px;height:10px;margin-right:6px;border-radius:2px}";
 
+/// A Concept's colour: by its place in the run file, never by its rank.
+fn color(concept: usize) -> &'static str {
+    PALETTE[concept % PALETTE.len()]
+}
+
 /// x position of a 1–5 rating inside the chart area.
 fn x_of(rating: f64) -> f64 {
     LABEL_W + (rating - 1.0) / 4.0 * (W - LABEL_W - 20.0)
@@ -214,25 +219,32 @@ fn axis(h: &mut String, top: f64, bottom: f64) {
     }
 }
 
-fn ranking_chart(ranked: &[&ConceptResult]) -> String {
+fn ranking_chart(a: &Analysis) -> String {
     let row = 34.0;
+    let ranked: Vec<usize> = a
+        .ranking
+        .iter()
+        .copied()
+        .filter(|&concept| a.concepts[concept].rank.is_some())
+        .collect();
     let height = ranked.len() as f64 * row + 30.0;
     let mut s = format!(
         "<svg viewBox=\"0 0 {W} {height}\" role=\"img\" aria-label=\"Average Purchase intent per Concept with 95% band\">"
     );
     axis(&mut s, 0.0, ranked.len() as f64 * row);
-    for (i, c) in ranked.iter().enumerate() {
+    for (i, &concept) in ranked.iter().enumerate() {
+        let c = &a.concepts[concept];
         let y = i as f64 * row;
-        let color = PALETTE[i % PALETTE.len()];
         let _ = write!(
             s,
             "<text x=\"0\" y=\"{:.1}\">{}</text>\
-             <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"18\" fill=\"{color}\"/>",
+             <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"18\" fill=\"{}\"/>",
             y + 21.0,
             esc(&clip(&c.concept, 28)),
             x_of(1.0),
             y + 8.0,
-            x_of(c.average) - x_of(1.0)
+            x_of(c.average) - x_of(1.0),
+            color(concept)
         );
         if let Some((lo, hi)) = c.band {
             let _ = write!(
@@ -320,7 +332,7 @@ fn breakdown_chart(a: &Analysis, b: &crate::report::Breakdown) -> String {
         .map(|(i, c)| {
             format!(
                 "<span><i style=\"background:{}\"></i>{}</span>",
-                PALETTE[i % PALETTE.len()],
+                color(i),
                 esc(&c.concept)
             )
         })
@@ -351,7 +363,7 @@ fn breakdown_chart(a: &Analysis, b: &crate::report::Breakdown) -> String {
                     y + 4.0 + ci as f64 * bar,
                     x_of(*avg) - x_of(1.0),
                     bar - 2.0,
-                    PALETTE[ci % PALETTE.len()],
+                    color(ci),
                     esc(&a.concepts[ci].concept)
                 );
             }
