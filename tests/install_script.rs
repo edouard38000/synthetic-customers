@@ -157,7 +157,7 @@ impl Computer {
     /// The same, in a terminal where a setting (an environment variable) has this value.
     fn install_with(&self, setting: &str, value: impl AsRef<OsStr>) -> Output {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
-        Command::new("/bin/sh")
+        let run = Command::new("/bin/sh")
             .stdin(fs::File::open(script).unwrap())
             .env_clear()
             .env("HOME", self.path("home"))
@@ -166,7 +166,13 @@ impl Computer {
             .env("TMPDIR", self.path("tmp"))
             .env("GITHUB", self.path("github"))
             .output()
-            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fs::read_dir(self.path("tmp")).unwrap().count(),
+            0,
+            "temporary files left behind: {run:?}"
+        );
+        run
     }
 
     /// Installs, and gives what the script said.
@@ -397,6 +403,47 @@ fn a_download_that_is_missing_or_damaged_installs_nothing() {
             "{error}"
         );
         assert_eq!(computer.files_at_home(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_release_without_the_skill_leaves_the_one_you_have() {
+    let computer = Computer::new();
+    computer.install_ok();
+    let before = computer.files_at_home();
+    let work = tempfile::tempdir().unwrap();
+    fs::create_dir(work.path().join("synthetic-customers-9.8.7")).unwrap();
+    pack(
+        work.path(),
+        "synthetic-customers-9.8.7",
+        &computer.path("github/edouard38000/synthetic-customers/archive/refs/tags/v9.8.7.tar.gz"),
+    );
+
+    let run = computer.install();
+
+    assert!(!run.status.success(), "{run:?}");
+    let error = String::from_utf8(run.stderr).unwrap();
+    assert!(error.contains("skill"), "{error}");
+    assert!(error.contains("nothing was installed"), "{error}");
+    assert_eq!(computer.files_at_home(), before);
+}
+
+#[test]
+fn a_folder_it_cannot_write_to_is_named_in_plain_words() {
+    // A file where a folder should be stops everyone, also the root user of a container.
+    for (blocked, folder) in [(".local", ".local/bin"), (".claude", ".claude/skills")] {
+        let computer = Computer::new();
+        fs::write(computer.home(blocked), "").unwrap();
+
+        let run = computer.install();
+
+        assert!(!run.status.success(), "{run:?}");
+        let error = String::from_utf8(run.stderr).unwrap();
+        let folder = computer.home(folder);
+        assert!(
+            error.contains(&format!("could not write to {}", folder.display())),
+            "{error}"
+        );
     }
 }
 
